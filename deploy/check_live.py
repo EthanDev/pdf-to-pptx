@@ -49,6 +49,8 @@ def size_rejected(response):
         return True
     if response.status_code != 400:
         return False
+    if 'does not match the expected size' in response.text.lower():
+        return True  # plain-text 400 from resumable-session size checks
     try:
         error = response.json()['error']
         message = error.get('message', '').lower()
