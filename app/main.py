@@ -1,5 +1,5 @@
 import asyncio, base64, contextlib, functools, hashlib, hmac, logging, os, re, time
-from typing import Any
+from typing import Any, Literal
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
@@ -49,10 +49,10 @@ def _view(j: dict) -> dict:
     return out
 
 @tool
-async def convert_pdf(url: str, wait_seconds: int = 25) -> dict[str, Any]:
-    """Download the PDF at an https link and turn it into an editable PowerPoint (text becomes editable text boxes; shapes, charts and photos stay in a background picture). Waits up to wait_seconds (max 25); if not finished it returns state 'running' and a job_id: call job_status with it. Done: pptx_url is a download link (see links_expire_in; files stay up to 24 hours), report lists text boxes, any picture-only pages and warnings."""
+async def convert_pdf(url: str, wait_seconds: int = 25, font_policy: Literal['preserve', 'poppins'] = 'poppins') -> dict[str, Any]:
+    """Download an https PDF and turn it into PowerPoint: text becomes editable text boxes, while shapes, charts and photos stay in a background picture. font_policy defaults to poppins; choose preserve explicitly to retain source fonts. Waits up to wait_seconds (max 25); if unfinished call job_status with the job_id. Done: pptx_url is a download link and report lists text boxes, picture-only pages and warnings."""
     deadline = time.monotonic() + max(0, min(wait_seconds, WAIT_S))
-    try: jid = await asyncio.to_thread(jobs.start, url)
+    try: jid = await asyncio.to_thread(jobs.start, url, font_policy=font_policy)
     except (jobs.TooManyJobs, jobs.ServiceFull) as e: raise ToolError(str(e))
     while True:
         j = await asyncio.to_thread(jobs.get, jid)
@@ -110,6 +110,7 @@ async def mcp_auth(request, call_next):
 
 class ConvertReq(BaseModel):
     url: str
+    font_policy: Literal['preserve', 'poppins'] = 'poppins'
 
 @app.get("/health")
 async def health(): return {"ok": True}
@@ -117,7 +118,7 @@ async def health(): return {"ok": True}
 @app.post("/convert", status_code=202)
 def convert_start(req: ConvertReq, authorization: str | None = Header(None)):
     check(authorization)
-    try: return {"job_id": jobs.start(req.url)}
+    try: return {"job_id": jobs.start(req.url, font_policy=req.font_policy)}
     except jobs.TooManyJobs as e: raise HTTPException(429, str(e))
     except jobs.ServiceFull as e: raise HTTPException(503, str(e))
 

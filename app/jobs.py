@@ -98,7 +98,9 @@ def recover():
     _clean()
 
 
-def start(url: str, *, limits=None):
+def start(url: str, *, limits=None, font_policy='preserve'):
+    if font_policy not in ('preserve', 'poppins'):
+        raise ValueError('Invalid font policy.')
     options = settings.LIMITS | (limits or {})
     DATA.mkdir(parents=True, exist_ok=True)
     with _lock:
@@ -110,12 +112,13 @@ def start(url: str, *, limits=None):
             raise TooManyJobs(f'Too many conversions in progress ({MAX_ACTIVE}). Try again in a few minutes.')
         jid = uuid.uuid4().hex[:12]
         _p(jid).mkdir()
-        _write(jid, {'job_id': jid, 'state': 'queued', 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
-        POOL.submit(_run, jid, url, options)
+        _write(jid, {'job_id': jid, 'state': 'queued', 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                     'font_policy': font_policy})
+        POOL.submit(_run, jid, url, options, font_policy)
     return jid
 
 
-def _run(jid, url, limits):
+def _run(jid, url, limits, font_policy='preserve'):
     record = get(jid)
     if record is None:
         return
@@ -124,10 +127,12 @@ def _run(jid, url, limits):
     directory = _p(jid)
     child = None
     try:
+        if font_policy not in ('preserve', 'poppins'):
+            raise ValueError('Invalid font policy.')
         pdf, name = fetch.fetch_pdf(url, max_bytes=int(limits['max_pdf_mb'] * 1_000_000), allow_private=ALLOW_PRIVATE)
         (directory / 'in.pdf').write_bytes(pdf)
         del pdf
-        child = multiprocessing.get_context('spawn').Process(target=convert_worker.run, args=(str(directory.resolve()), limits))
+        child = multiprocessing.get_context('spawn').Process(target=convert_worker.run, args=(str(directory.resolve()), limits, font_policy))
         child.start()
         child.join(limits['convert_timeout_s'])
         if child.is_alive():

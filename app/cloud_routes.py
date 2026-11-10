@@ -32,6 +32,11 @@ def invoke(function, *args, **kwargs):
         raise HTTPException(503, 'The service is temporarily unavailable.') from None
 
 
+class Claim(BaseModel):
+    font_policy_protocol: str | None = Field(default=None, max_length=64)
+    font_policy_nonce: str | None = Field(default=None, max_length=64)
+
+
 class Attempt(BaseModel):
     attempt_id: str = Field(pattern=r'^[0-9a-f]{32}$')
 
@@ -51,8 +56,10 @@ class Failure(Attempt):
 
 
 @router.post('/internal/jobs/{jid}/claim')
-def claim(jid: str, authorization: str | None = Header(None)):
-    return invoke(jobs.backend.claim, jid, token(authorization))
+def claim(jid: str, body: Claim | None = None, authorization: str | None = Header(None)):
+    body = body or Claim()
+    return invoke(jobs.backend.claim, jid, token(authorization),
+                  font_policy_protocol=body.font_policy_protocol, font_policy_nonce=body.font_policy_nonce)
 
 
 @router.post('/internal/jobs/{jid}/upload')

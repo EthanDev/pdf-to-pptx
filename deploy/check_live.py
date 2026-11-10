@@ -116,7 +116,7 @@ async def mcp_check():
                 names=sorted(t.name for t in (await client.list_tools()).tools)
                 assert names==['convert_pdf','get_pptx_file','job_status']
                 async def convert(url):
-                    result=await client.call_tool('convert_pdf',{'url':url,'wait_seconds':0})
+                    result=await client.call_tool('convert_pdf',{'url':url,'wait_seconds':0,'font_policy':'preserve'})
                     assert not result.isError
                     job=result.structuredContent
                     for _ in range(120):

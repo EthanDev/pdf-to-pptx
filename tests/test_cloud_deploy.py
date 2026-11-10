@@ -1,5 +1,8 @@
 """Deployment crash/retry and source-attribution regressions; no cloud calls."""
 import importlib.util
+import copy
+import os
+import contextlib
 import json
 from pathlib import Path
 import shutil
@@ -44,25 +47,14 @@ class Deployment(unittest.TestCase):
         with patch.object(gcp,'cloud',side_effect=cloud):
             gcp.ensure_secret('fixture','api@example.invalid');gcp.ensure_secret('fixture','api@example.invalid')
         self.assertEqual(len(writes),1)
-    def test_redeploy_preserves_existing_urls_and_immutable_image(self):
-        with tempfile.TemporaryDirectory() as directory:
-            evidence=Path(directory)
-            state={name:name+'@example.invalid' for name in ('api','worker','invoker','reader','scheduler')}
-            state['secret_versions']={'pptx-api-token':'1','pptx-link-key':'1'}
-            (evidence/'cloud-resources.json').write_text(json.dumps(state))
-            (evidence/'image.json').write_text(json.dumps({'image':'registry/service@sha256:'+'a'*64,'revision':'b'*40}))
-            requests=[]
-            def cloud(*args,**kwargs):
-                if args[:3]==('run','services','describe'):
-                    return {'status':{'url':'https://'+args[3]+'.example.run.app'}}
-                if args[:2]==('run','deploy'):
-                    envfile=next(x.split('=',1)[1] for x in args if x.startswith('--env-vars-file='))
-                    values=json.loads(Path(envfile).read_text());requests.append(values)
-                    self.assertNotIn('https://unconfigured.run.app',values.values())
-                    self.assertTrue(any('@sha256:' in x for x in args))
-                return {}
-            with patch.object(gcp,'EVIDENCE',evidence),patch.object(gcp,'cloud',side_effect=cloud):gcp.deploy()
-            self.assertEqual(len(requests),2)
+    def test_deploy_fails_closed_before_any_cloud_mutation(self):
+        # Until admission and deploy are fenced by a shared, durable lease,
+        # the legacy deploy sequence cannot safely drain or upgrade live jobs.
+        with patch.dict(os.environ, {'FORWARD_ONLY_POLICY_UPGRADE':'0'}),patch.object(gcp,'cloud') as cloud:
+            for action in (gcp.deploy,gcp.enable_poppins):
+                with self.assertRaisesRegex(RuntimeError, 'deployment safety gate'):
+                    action()
+            cloud.assert_not_called()
     def test_enabled_numeric_version_is_pinned_instead_of_disabled_latest(self):
         def cloud(*args,**kwargs):
             if args[:3]==('secrets','versions','list'):
@@ -76,6 +68,190 @@ class Deployment(unittest.TestCase):
         with patch.object(gcp,'cloud',side_effect=RuntimeError('PERMISSION_DENIED: resource may not exist')) as cloud:
             with self.assertRaises(RuntimeError):gcp.ensure(['describe'],['create'])
             self.assertEqual(cloud.call_count,1)
+
+
+DESCRIPTOR={'image':'registry/service@sha256:'+'a'*64,'revision':'b'*40}
+
+
+class FakeCloud:
+    def __init__(self, queue='RUNNING', fail_at=None):
+        self.queue=queue;self.calls=[];self.fail_at=fail_at;self.services={};self.revisions={}
+        self.tasks=[]
+        for name,url in ((gcp.API,'https://api-test.a.run.app'),(gcp.WORKER,'https://worker-test.a.run.app')):
+            env={'SOURCE_REVISION':'c'*40}
+            env.update({'WORKER_URL':'https://worker-test.a.run.app', 'API_TOKEN':None} if name==gcp.API else {'COORDINATOR_URL':'https://api-test.a.run.app'})
+            entries=[{'name':k,'value':v} if v is not None else {'name':k,'valueFrom':{'secretKeyRef':{'name':'api-secret','key':'1'}}} for k,v in env.items()]
+            self.services[name]={'metadata':{'generation':1},'spec':{'traffic':[{'revisionName':name+'-r0','percent':100}],
+                'template':{'spec':{'serviceAccountName':name+'@example.invalid','containers':[{'image':'old','env':entries}]}}},
+                'status':{'url':url,'traffic':[{'revisionName':name+'-r0','percent':100}], 'latestCreatedRevisionName':name+'-r0',
+                          'latestReadyRevisionName':name+'-r0','observedGeneration':1,'conditions':[{'type':'Ready','status':'True'}]}}
+            self.revisions[name+'-r0']={'spec':copy.deepcopy(self.services[name]['spec']['template']['spec']),
+                'status':{'imageDigest':'old','conditions':[{'type':'Ready','status':'True'}]}}
+    def __call__(self,*args,**kwargs):
+        self.calls.append(args)
+        if self.fail_at==len(self.calls): raise RuntimeError('denied private-url?secret=do-not-echo')
+        if args[:3]==('run','services','describe'):return copy.deepcopy(self.services[args[3]])
+        if args[:3]==('run','revisions','describe'):return copy.deepcopy(self.revisions[args[3]])
+        if args[:2]==('run','deploy'):
+            name=args[2];s=self.services[name];generation=s['metadata']['generation']+1
+            updates=next(v.split('=',1)[1] for v in args if v.startswith('--update-env-vars=')).split(',')
+            env=gcp.environment(s)
+            for item in updates:
+                key,value=item.split('=',1);env[key]={'name':key,'value':value}
+            s['spec']['template']['spec']['containers'][0]['env']=list(env.values())
+            revision=name+'-r'+str(generation)
+            s['metadata']['generation']=generation;s['status']['observedGeneration']=generation
+            s['status']['latestCreatedRevisionName']=s['status']['latestReadyRevisionName']=revision
+            self.revisions[revision]={'spec':copy.deepcopy(s['spec']['template']['spec']),
+                'status':{'imageDigest':DESCRIPTOR['image'],'conditions':[{'type':'Ready','status':'True'}]}}
+            return {}
+        if args[:3]==('run','services','update-traffic'):
+            name=args[3];revision=next(v.split('=',1)[1].rsplit('=',1)[0] for v in args if v.startswith('--to-revisions='))
+            self.services[name]['status']['traffic']=[{'revisionName':revision,'percent':100}]
+            self.services[name]['spec']['traffic']=[{'revisionName':revision,'percent':100}]
+            return {}
+        if args[:3]==('tasks','queues','describe'):return {'state':self.queue}
+        if args[:3]==('tasks','queues','pause'):self.queue='PAUSED';return {}
+        if args[:3]==('tasks','queues','resume'):self.queue='RUNNING';return {}
+        if args[:2]==('tasks','list'):return self.tasks
+        raise AssertionError(args)
+
+
+class ForwardRelease(unittest.TestCase):
+    @contextlib.contextmanager
+    def setup(self, cloud=None, idle=None, gate=None):
+        cloud=cloud or FakeCloud()
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            evidence=Path(directory)
+            (evidence/'cloud-resources.json').write_text(json.dumps({'secret_versions':{'pptx-api-token':'1'}}))
+            (evidence/'image.json').write_text(json.dumps(DESCRIPTOR))
+            stack.enter_context(patch.object(gcp,'EVIDENCE',evidence))
+            stack.enter_context(patch.dict(os.environ,{'FORWARD_ONLY_POLICY_UPGRADE':'1'}))
+            stack.enter_context(patch.object(gcp,'cloud',side_effect=cloud))
+            stack.enter_context(patch.object(gcp,'verify_release'))
+            idle_mock=stack.enter_context(patch.object(gcp,'assert_idle',side_effect=idle))
+            gate_mock=stack.enter_context(patch.object(gcp,'mcp_gate_off',side_effect=gate))
+            yield cloud,evidence,idle_mock,gate_mock
+
+    def test_success_worker_first_explicit_false_exact_routes_and_no_secrets_reset(self):
+        with self.setup() as (cloud,evidence,idle,gate):
+            gcp.deploy()
+            deploys=[c for c in cloud.calls if c[:2]==('run','deploy')]
+            self.assertEqual([c[2] for c in deploys],[gcp.WORKER,gcp.API])
+            self.assertTrue(all('--no-traffic' in c and '--image='+DESCRIPTOR['image'] in c for c in deploys))
+            self.assertIn('ENABLE_POPPINS_JOBS=false',str(deploys[1]))
+            self.assertNotIn('--set-secrets',str(cloud.calls));self.assertNotIn('ENABLE_POPPINS_JOBS=true',str(cloud.calls))
+            self.assertEqual(cloud.queue,'RUNNING');self.assertEqual(idle.call_count,3);gate.assert_called_once()
+            self.assertEqual(json.loads((evidence/'forward-upgrade.json').read_text())['stage'],'gated')
+            secret=gcp.environment(cloud.services[gcp.API])['API_TOKEN']
+            self.assertIn('valueFrom',secret)
+
+    def test_prior_paused_queue_remains_paused(self):
+        with self.setup(FakeCloud(queue='PAUSED')) as (cloud,_,_,_):
+            gcp.deploy();self.assertEqual(cloud.queue,'PAUSED')
+            self.assertFalse(any(c[:3]==('tasks','queues','resume') for c in cloud.calls))
+
+    def test_nonempty_or_unknown_queue_refused(self):
+        for tasks in ([{'name':'pending'}],None):
+            cloud=FakeCloud();cloud.tasks=tasks
+            with self.setup(cloud):
+                with self.assertRaises(RuntimeError):gcp.deploy()
+                self.assertFalse(any(c[:2]==('run','deploy') for c in cloud.calls))
+
+    def test_active_work_after_pause_restores_only_queue(self):
+        with self.setup(idle=[None,RuntimeError('active')]) as (cloud,_,_,_):
+            with self.assertRaises(RuntimeError):gcp.deploy()
+            self.assertEqual(cloud.queue,'RUNNING')
+            self.assertFalse(any(c[:2]==('run','deploy') for c in cloud.calls))
+
+    def test_every_provider_failure_stops_rollout_without_enable_or_downgrade(self):
+        with self.setup() as (successful,_,_,_):gcp.deploy()
+        for failure in range(1,len(successful.calls)+1):
+            cloud=FakeCloud(fail_at=failure)
+            with self.subTest(failure=failure),self.setup(cloud):
+                with self.assertRaises(RuntimeError) as caught:gcp.deploy()
+                self.assertNotIn('do-not-echo',str(caught.exception))
+                self.assertNotIn('ENABLE_POPPINS_JOBS=true',str(cloud.calls))
+                # Only restoring a pause is permitted after a pre-rollout failure.
+                later=cloud.calls[failure:]
+                self.assertTrue(all(c[:3]==('tasks','queues','resume') for c in later))
+                if any(c[:2]==('run','deploy') for c in cloud.calls):
+                    self.assertFalse(any(c[:3]==('tasks','queues','resume') for c in later))
+
+    def test_gate_probe_failure_keeps_queue_paused_and_never_enables(self):
+        with self.setup(gate=RuntimeError('bad schema')) as (cloud,_,_,_):
+            with self.assertRaises(RuntimeError):gcp.deploy()
+            self.assertEqual(cloud.queue,'PAUSED')
+            self.assertNotIn('ENABLE_POPPINS_JOBS=true',str(cloud.calls))
+
+    def test_preflight_tags_mixed_traffic_and_legacy_target_mismatch_refused(self):
+        for change in ('tag','split','url'):
+            cloud=FakeCloud()
+            if change=='tag':cloud.services[gcp.API]['spec']['traffic'][0]['tag']='old'
+            elif change=='split':cloud.services[gcp.API]['status']['traffic'][0]['percent']=99
+            else:cloud.services[gcp.WORKER]['spec']['template']['spec']['containers'][0]['env'].append({'name':'COORDINATOR_URL','value':'https://other.a.run.app'})
+            with self.subTest(change=change),self.setup(cloud):
+                with self.assertRaises(RuntimeError):gcp.deploy()
+                self.assertFalse(any(c[:2]==('run','deploy') for c in cloud.calls))
+
+    def test_wrong_staged_digest_blocks_routing(self):
+        cloud=FakeCloud()
+        original=cloud.__call__
+        def call(*args,**kwargs):
+            result=original(*args,**kwargs)
+            if args[:3]==('run','revisions','describe'):result['status']['imageDigest']='wrong'
+            return result
+        with self.setup(cloud):
+            with patch.object(gcp,'cloud',side_effect=call):
+                with self.assertRaises(RuntimeError):gcp.deploy()
+            self.assertFalse(any(c[:3]==('run','services','update-traffic') for c in cloud.calls))
+
+    def test_enable_requires_fresh_proof_and_never_downgrades_after_failure(self):
+        with self.setup() as (cloud,evidence,_,_):
+            gcp.deploy();start=len(cloud.calls)
+            with patch.object(gcp,'preserve_proof',side_effect=RuntimeError('missing')):
+                with self.assertRaises(RuntimeError):gcp.enable_poppins()
+            self.assertFalse(any(c[:2]==('run','deploy') for c in cloud.calls[start:]))
+            with patch.object(gcp,'preserve_proof'),patch.object(gcp,'default_poppins_smoke',side_effect=RuntimeError('smoke')):
+                with self.assertRaises(RuntimeError):gcp.enable_poppins()
+            marker=json.loads((evidence/'forward-upgrade.json').read_text())
+            self.assertEqual(marker['stage'],'enable-in-progress')
+            self.assertEqual(gcp.value(cloud.services[gcp.API],'ENABLE_POPPINS_JOBS'),'true')
+            calls=len(cloud.calls)
+            with self.assertRaises(RuntimeError):gcp.enable_poppins()
+            self.assertEqual(len(cloud.calls),calls)
+
+    def test_enable_success_requires_compatible_worker_and_default_smoke(self):
+        with self.setup() as (cloud,evidence,_,_):
+            gcp.deploy()
+            with patch.object(gcp,'preserve_proof'),patch.object(gcp,'default_poppins_smoke',return_value={'status':'pass','font_policy':'poppins'}) as smoke:
+                gcp.enable_poppins();smoke.assert_called_once()
+            self.assertEqual(json.loads((evidence/'forward-upgrade.json').read_text())['stage'],'enabled')
+
+    def test_idle_checks_fail_closed_on_incomplete_or_active_metadata(self):
+        counters={'active':0,'running':0,'reserved':0}
+        gcp.check_idle_records(counters,[],[])
+        for c,jobs,attempts in ((None,[],[]),({'active':False,'running':0,'reserved':0},[],[]),
+             (counters,[{'state':'queued','cleanup_pending':False}],[]),
+             (counters,[{'state':'done','cleanup_pending':True}],[]),
+             (counters,[],[{'phase':'active'}])):
+            with self.assertRaises(RuntimeError):gcp.check_idle_records(c,jobs,attempts)
+
+    def test_live_gate_probe_rejects_old_schema_or_wrong_default(self):
+        from unittest.mock import MagicMock
+        state={'secret_versions':{'pptx-api-token':'1'},'api_url':'https://api-test.a.run.app'}
+        for default in (None,'preserve','poppins'):
+            schema={'properties':{}}
+            if default:schema['properties']['font_policy']={'enum':['preserve','poppins'],'default':default}
+            response=MagicMock(status_code=200)
+            response.json.return_value={'license':'AGPL-3.0-only','revision':DESCRIPTOR['revision'],'source':gcp.SOURCE+'/tree/'+DESCRIPTOR['revision']}
+            with patch.object(gcp,'private_value',return_value='private-token'),patch.object(gcp.httpx,'Client') as client,patch.object(gcp,'rpc') as rpc:
+                client.return_value.__enter__.return_value.get.return_value=response
+                rpc.side_effect=[{'tools':[{'name':'convert_pdf','inputSchema':schema}]},{'isError':True,'content':[{'text':'Poppins conversions are temporarily unavailable.'}]}]
+                if default=='poppins':gcp.mcp_gate_off(state,DESCRIPTOR)
+                else:
+                    with self.assertRaises(RuntimeError):gcp.mcp_gate_off(state,DESCRIPTOR)
+                    self.assertEqual(rpc.call_count,1)
 
 
 if __name__=='__main__':unittest.main()

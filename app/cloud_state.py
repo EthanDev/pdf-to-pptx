@@ -1,6 +1,8 @@
 """Durable job protocol. Transactions contain no network/file side effects."""
 import hashlib
 import hmac
+import json
+import os
 import re
 import threading
 import time
@@ -8,6 +10,15 @@ import uuid
 
 TERMINAL = {'done', 'failed', 'expired'}
 COUNTERS = 'meta/counters'
+FONT_POLICY_PROTOCOL = 'font-policy-v1'
+
+
+def font_policy_ack(token, jid, aid, terminal, policy, nonce):
+    # The claim credential is scoped to this job; bind the response to this
+    # request and selection without exposing the credential in the response.
+    message = json.dumps([FONT_POLICY_PROTOCOL, jid, aid, terminal, policy, nonce],
+                         separators=(',', ':'), ensure_ascii=True).encode()
+    return hmac.new(token.encode(), message, hashlib.sha256).hexdigest()
 
 
 class Full(Exception):
@@ -48,7 +59,9 @@ def attemptkey(jid, aid):
 
 class CloudJobs:
     def __init__(self, repo, objects, queue, key, limits, *, now=time.time,
-                 max_active=20, max_data_mb=2000):
+                 max_active=20, max_data_mb=2000, allow_poppins=None):
+        self.allow_poppins = (os.environ.get('ENABLE_POPPINS_JOBS') == 'true'
+                              if allow_poppins is None else allow_poppins)
         self.repo, self.objects, self.queue = repo, objects, queue
         self.key, self.limits, self.now = key, limits, now
         self.max_active, self.max_data = max_active, int(max_data_mb * 1_000_000)
@@ -66,7 +79,11 @@ class CloudJobs:
         if not token or not hmac.compare_digest(token.encode(), expected.encode()):
             raise Rejected('Invalid job credential.')
 
-    def start(self, url, *, limits=None):
+    def start(self, url, *, limits=None, font_policy='preserve'):
+        if font_policy not in ('preserve', 'poppins'):
+            raise ValueError('Invalid font policy.')
+        if font_policy == 'poppins' and not self.allow_poppins:
+            raise Full('Poppins conversions are temporarily unavailable.')
         jid, now = uuid.uuid4().hex[:12], self.now()
         options = self.limits | (limits or {})
         def admit(d):
@@ -81,7 +98,8 @@ class CloudJobs:
             d[COUNTERS] = c
             d[jobkey(jid)] = {'job_id': jid, 'state': 'queued', 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
                              'created_at': now, 'deadline': now + 1800, 'outbox': True, 'url': url,
-                             'attempts': [], 'attempt_id': '', 'limits': options, 'cleanup_pending': False}
+                             'attempts': [], 'attempt_id': '', 'limits': options, 'font_policy': font_policy,
+                             'cleanup_pending': False}
             return jid
         self.repo.atomic([jobkey(jid), COUNTERS], admit)
         self.dispatch(jid)
@@ -121,39 +139,57 @@ class CloudJobs:
         if error:
             job['error'] = error
 
-    def claim(self, jid, token):
+    def claim(self, jid, token, *, font_policy_protocol=None, font_policy_nonce=None):
         self.authenticate(jid, token)
+        capable = (font_policy_protocol == FONT_POLICY_PROTOCOL and isinstance(font_policy_nonce, str)
+                   and bool(re.fullmatch(r'[0-9a-f]{32}', font_policy_nonce)))
         aid, now = uuid.uuid4().hex, self.now()
         jk, ak = jobkey(jid), attemptkey(jid, aid)
         def claim(d):
             j, c = d[jk], d[COUNTERS]
             if not j:
                 raise Rejected('No such job.')
+            font_policy = j.get('font_policy', 'preserve')
+            if font_policy not in ('preserve', 'poppins'):
+                raise Rejected('Invalid font policy.')
+            # An old worker ignores the selected policy. Refuse before *any*
+            # mutation, including deadline/attempt-limit terminal transitions.
+            if font_policy == 'poppins' and not capable:
+                raise Busy('A compatible worker is required.')
+            def reply(terminal, attempt_id=''):
+                result = {'terminal': terminal}
+                if capable:
+                    result.update(font_policy=font_policy, font_policy_protocol=FONT_POLICY_PROTOCOL,
+                                  font_policy_nonce=font_policy_nonce,
+                                  font_policy_ack=font_policy_ack(token, jid, attempt_id, terminal, font_policy, font_policy_nonce))
+                return result
             if j['state'] in TERMINAL:
-                return {'terminal': True}
+                return reply(True)
             if now >= j['deadline']:
                 self._end(j, c, 'failed', 'The job could not finish within 30 minutes. Start it again.')
-                return {'terminal': True}
+                return reply(True)
             if j['state'] != 'queued' or c['running'] >= 2:
                 raise Busy('An attempt is already running. Try again later.')
             if len(j['attempts']) >= 3:
                 self._end(j, c, 'failed', 'The conversion stopped after three attempts. Start it again.')
-                return {'terminal': True}
+                return reply(True)
             reserve = 2 * int(j['limits']['max_pptx_mb'] * 1_000_000)
             if c['used'] + c['reserved'] + reserve > self.max_data:
                 self._end(j, c, 'failed', 'The service is full. Try again later.')
-                return {'terminal': True}
+                return reply(True)
             c['reserved'] += reserve
             c['running'] += 1
             j.update(state='running', attempt_id=aid, cleanup_pending=True)
             j['attempts'].append(aid)
             d[ak] = {'job_id': jid, 'attempt_id': aid, 'phase': 'active', 'lease': now+600,
+                     'font_policy': font_policy, 'font_policy_protocol': FONT_POLICY_PROTOCOL if capable else None,
                      'reservation': reserve, 'released': False, 'running_released': False,
                      'stage': f'attempts/{jid}/{aid}.pptx', 'final': f'final/{jid}/{aid}.pptx',
                      'upload_may_exist': False, 'copy_may_exist': False,
                      'stage_fenced': False, 'final_fenced': False, 'session': '', 'expected_size': 0}
-            return {'terminal': False, 'attempt_id': aid, 'credential': self.capability(jid, aid),
-                    'url': j['url'], 'limits': j['limits'], 'budget': max(1, min(300, int(j['deadline']-now-10)))}
+            return reply(False, aid) | {'attempt_id': aid, 'credential': self.capability(jid, aid),
+                    'url': j['url'], 'limits': j['limits'], 'font_policy': font_policy,
+                    'budget': max(1, min(300, int(j['deadline']-now-10)))}
         return self.repo.atomic([jk, ak, COUNTERS], claim)
 
     def _valid(self, j, a, *, phases=('active',)):
@@ -196,9 +232,17 @@ class CloudJobs:
         current = self.repo.get(jk)
         if current and current['state'] == 'done' and current['attempt_id'] == aid:
             return
+        def validate_report(j, a):
+            if not isinstance(report, dict) or not isinstance(report.get('pages'), int):
+                raise Rejected('The result report is invalid.')
+            if j.get('font_policy', 'preserve') == 'poppins' and (
+                    a.get('font_policy_protocol') != FONT_POLICY_PROTOCOL
+                    or a.get('font_policy') != 'poppins' or report.get('font_policy') != 'poppins'):
+                raise Rejected('The result font policy could not be verified.')
         def publishing(d):
             j, a = d[jk], d[ak]
             self._valid(j, a, phases=('active', 'publishing'))
+            validate_report(j, a)
             if not a['upload_may_exist']:
                 raise Rejected('There is no uploaded result.')
             a.update(phase='publishing', copy_may_exist=True)
@@ -211,14 +255,13 @@ class CloudJobs:
         final = self.objects.promote(a['stage'], meta['generation'], a['final'])
         if final['size'] != meta['size'] or final['md5'] != meta['md5']:
             raise Rejected('The uploaded result could not be verified.')
-        if not isinstance(report, dict) or not isinstance(report.get('pages'), int):
-            raise Rejected('The result report is invalid.')
         safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', filename)[:100]
         if not safe_name.endswith('.pptx'):
             safe_name = 'document.pptx'
         def publish(d):
             j, attempt, c = d[jk], d[ak], d[COUNTERS]
             self._valid(j, attempt, phases=('publishing',))
+            validate_report(j, attempt)
             self._end(j, c, 'done')
             j.update(file=safe_name, size_bytes=final['size'], report=report,
                      object=attempt['final'], generation=final['generation'], size_accounted=True)

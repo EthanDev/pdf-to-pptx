@@ -8,6 +8,11 @@ import subprocess
 import io
 import tarfile
 import tempfile
+import re
+import sys
+import time
+
+import httpx
 
 PROJECT = 'pdf-to-pptx-261103-7ec3'
 ACCOUNT = 'ethan@cashew.ai'
@@ -16,9 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE = ROOT/'.quality/deployment'
 
 
-def cloud(*args, data=None):
-    result = subprocess.run(['gcloud', *args, '--project='+PROJECT, '--account='+ACCOUNT,
-                             '--quiet', '--format=json'], input=data, capture_output=True, text=True)
+def cloud(*args, data=None, format='json'):
+    result = subprocess.run([os.environ.get('GCLOUD', 'gcloud'), *args, '--project='+PROJECT, '--account='+ACCOUNT,
+                             '--quiet', '--format='+format], input=data, capture_output=True, text=True)
     if result.returncode:
         # Commands never contain secret values; secret payloads use stdin only.
         raise RuntimeError(result.stderr.strip())
@@ -157,52 +162,332 @@ def build():
     print('Built pinned image for source '+revision)
 
 
+API = 'pdf-to-pptx-api'
+WORKER = 'pdf-to-pptx-worker'
+SOURCE = 'https://github.com/EthanDev/pdf-to-pptx'
+
+
+def forward_guard():
+    if os.environ.get('FORWARD_ONLY_POLICY_UPGRADE') != '1':
+        raise RuntimeError('deployment safety gate: set FORWARD_ONLY_POLICY_UPGRADE=1 only for the reviewed forward-only upgrade; clients must not request Poppins before release.')
+
+
+def private_value(*args):
+    result = subprocess.run([os.environ.get('GCLOUD', 'gcloud'), *args, '--project='+PROJECT,
+                             '--account='+ACCOUNT, '--quiet'], capture_output=True, text=True)
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError('Owner authorization or secret access failed; private details withheld.')
+    return result.stdout.strip()
+
+
+def firestore_db():
+    from google.cloud import firestore
+    from google.oauth2.credentials import Credentials
+    return firestore.Client(project=PROJECT, credentials=Credentials(token=private_value('auth', 'print-access-token')))
+
+
+def check_idle_records(counters, jobs, attempts):
+    if not counters or any(type(counters.get(k)) is not int or counters[k] != 0 for k in ('active', 'running', 'reserved')):
+        raise RuntimeError('Outstanding or unknown job counters; stop and drain normally.')
+    for job in jobs:
+        if not job or job.get('state') not in ('done', 'failed', 'expired') or job.get('cleanup_pending') is not False:
+            raise RuntimeError('Outstanding jobs or cleanup; stop and drain normally.')
+    for attempt in attempts:
+        if (not attempt or attempt.get('phase') not in ('published', 'fenced')
+                or attempt.get('released') is not True or attempt.get('running_released') is not True
+                or attempt.get('stage_fenced') is not True
+                or (attempt['phase'] == 'fenced' and attempt.get('final_fenced') is not True)):
+            raise RuntimeError('Outstanding attempts; stop and drain normally.')
+
+
+def assert_idle():
+    db = firestore_db()
+    # Select only control metadata, never PDF URLs, credentials, reports or text.
+    counters = db.document('meta/counters').get(timeout=30).to_dict()
+    jobs = (s.to_dict() for s in db.collection('jobs').select(['state', 'cleanup_pending']).stream(timeout=30))
+    attempts = (s.to_dict() for s in db.collection('attempts').select(
+        ['phase', 'released', 'running_released', 'stage_fenced', 'final_fenced']).stream(timeout=30))
+    check_idle_records(counters, jobs, attempts)
+
+
+def queue_state():
+    result = cloud('tasks', 'queues', 'describe', 'convert', '--location='+REGION)
+    if not isinstance(result, dict) or result.get('state') not in ('RUNNING', 'PAUSED'):
+        raise RuntimeError('Unknown queue state.')
+    return result['state']
+
+
+def empty_queue():
+    tasks = cloud('tasks', 'list', '--queue=convert', '--location='+REGION, format='json(name)')
+    if not isinstance(tasks, list) or tasks:
+        raise RuntimeError('Queue is not verified empty; no tasks will be deleted.')
+
+
+def describe(name):
+    return cloud('run', 'services', 'describe', name, '--region='+REGION)
+
+
+def ready(resource):
+    if not isinstance(resource, dict) or not any(c.get('type') == 'Ready' and c.get('status') == 'True'
+                                               for c in resource.get('status', {}).get('conditions', [])):
+        raise RuntimeError('Cloud Run resource is not Ready.')
+    generation = resource.get('metadata', {}).get('generation')
+    if generation is not None and str(resource.get('status', {}).get('observedGeneration')) != str(generation):
+        raise RuntimeError('Cloud Run status has not observed the current generation.')
+
+
+def environment(resource):
+    values = resource['spec']['template']['spec']['containers'][0].get('env', [])
+    if len({e['name'] for e in values}) != len(values):
+        raise RuntimeError('Duplicate environment keys.')
+    return {e['name']: e for e in values}
+
+
+def value(resource, key):
+    return environment(resource).get(key, {}).get('value')
+
+
+def route(resource, expected_url=None, expected_revision=None):
+    ready(resource)
+    for traffic in (resource.get('spec', {}).get('traffic', []), resource['status'].get('traffic', [])):
+        if not isinstance(traffic, list) or any(t.get('tag') for t in traffic):
+            raise RuntimeError('Revision tags are not permitted during this upgrade.')
+    traffic = resource['status'].get('traffic', [])
+    if len(traffic) != 1 or traffic[0].get('percent') != 100 or not traffic[0].get('revisionName'):
+        raise RuntimeError('Exactly one observed 100-percent traffic target is required.')
+    revision = traffic[0]['revisionName']
+    if expected_revision and revision != expected_revision:
+        raise RuntimeError('Unexpected live revision.')
+    url = resource['status'].get('url', '')
+    if not re.fullmatch(r'https://[a-z0-9-]+\.a\.run\.app|https://[a-z0-9-]+\.run\.app', url):
+        raise RuntimeError('Expected a stable Cloud Run service URL.')
+    if expected_url and url != expected_url:
+        raise RuntimeError('Service URL changed.')
+    return revision
+
+
+def verify_release(descriptor):
+    revision, image = descriptor.get('revision', ''), descriptor.get('image', '')
+    if not re.fullmatch(r'[0-9a-f]{40}', revision) or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', image):
+        raise RuntimeError('Source commit and immutable image digest are required.')
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=ROOT, text=True).strip():
+        raise RuntimeError('Commit the verified source; dirty deployments are refused.')
+    if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() != revision:
+        raise RuntimeError('Image descriptor does not match the source checkout.')
+    with httpx.Client(timeout=30, trust_env=False, follow_redirects=False) as http:
+        response = http.get('https://api.github.com/repos/EthanDev/pdf-to-pptx/commits/'+revision)
+        if response.status_code != 200 or response.json().get('sha') != revision:
+            raise RuntimeError('The exact source commit must be publicly available before deployment.')
+
+
+def verify_revision(name, revision, descriptor, changes, previous):
+    resource = describe(name)
+    route(resource, previous['status']['url'], revision)
+    actual = cloud('run', 'revisions', 'describe', revision, '--region='+REGION)
+    ready(actual)
+    if actual.get('status', {}).get('imageDigest') != descriptor['image']:
+        raise RuntimeError('Live revision image does not match the pinned digest.')
+    expected = environment(previous) | {k: {'name': k, 'value': v} for k, v in changes.items()}
+    if environment(resource) != expected or {e['name']: e for e in actual['spec']['containers'][0].get('env', [])} != expected:
+        raise RuntimeError('Live environment or secret references changed unexpectedly.')
+    if resource['spec']['template']['spec'].get('serviceAccountName') != previous['spec']['template']['spec'].get('serviceAccountName'):
+        raise RuntimeError('Runtime identity changed unexpectedly.')
+    return resource
+
+
+def rollout(name, descriptor, changes, previous):
+    cloud('run', 'deploy', name, '--region='+REGION, '--image='+descriptor['image'], '--no-traffic',
+          '--update-env-vars='+','.join(k+'='+v for k, v in changes.items()))
+    staged = describe(name)
+    # No-traffic deployment must not alter existing service routing or tags.
+    route(staged, previous['status']['url'], route(previous))
+    revision = staged['status'].get('latestCreatedRevisionName')
+    if not revision or staged['status'].get('latestReadyRevisionName') != revision:
+        raise RuntimeError('Staged revision is not the latest Ready revision.')
+    actual = cloud('run', 'revisions', 'describe', revision, '--region='+REGION)
+    ready(actual)
+    if actual.get('status', {}).get('imageDigest') != descriptor['image']:
+        raise RuntimeError('Staged image does not match the pinned digest.')
+    expected = environment(previous) | {k: {'name': k, 'value': v} for k, v in changes.items()}
+    if {e['name']: e for e in actual['spec']['containers'][0].get('env', [])} != expected:
+        raise RuntimeError('Staged environment does not match expected preserved settings.')
+    cloud('run', 'services', 'update-traffic', name, '--region='+REGION, '--to-revisions='+revision+'=100')
+    verify_revision(name, revision, descriptor, changes, previous)
+    return revision
+
+
+def rpc(http, base, method, params=None):
+    response = http.post(base+'/mcp', json={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}})
+    if response.status_code != 200:
+        raise RuntimeError('Live MCP request failed.')
+    body = response.json()
+    if not isinstance(body.get('result'), dict):
+        raise RuntimeError('Invalid live MCP response.')
+    return body['result']
+
+
+def mcp_gate_off(state, descriptor):
+    version = state['secret_versions']['pptx-api-token']
+    if not re.fullmatch(r'[1-9][0-9]*', version):
+        raise RuntimeError('A pinned numeric API secret version is required.')
+    token = private_value('secrets', 'versions', 'access', version, '--secret=pptx-api-token')
+    with httpx.Client(timeout=30, trust_env=False, follow_redirects=False,
+                      headers={'Authorization': 'Bearer '+token, 'Accept': 'application/json, text/event-stream'}) as http:
+        source = http.get(state['api_url']+'/source')
+        if source.status_code != 200 or source.json() != {'license': 'AGPL-3.0-only', 'revision': descriptor['revision'], 'source': SOURCE+'/tree/'+descriptor['revision']}:
+            raise RuntimeError('Live source attribution mismatch.')
+        tools = rpc(http, state['api_url'], 'tools/list')['tools']
+        schema = next(t for t in tools if t['name'] == 'convert_pdf')['inputSchema']
+        prop = schema['properties'].get('font_policy', {})
+        if prop.get('enum') != ['preserve', 'poppins'] or prop.get('default') != 'poppins':
+            raise RuntimeError('Live MCP policy schema mismatch.')
+        result = rpc(http, state['api_url'], 'tools/call', {'name': 'convert_pdf', 'arguments':
+            {'url': 'https://127.0.0.1/policy-gate-probe.pdf', 'wait_seconds': 0}})
+        if result.get('isError') is not True or 'Poppins conversions are temporarily unavailable.' not in str(result.get('content', [])) or result.get('structuredContent', {}).get('job_id'):
+            raise RuntimeError('Poppins gate-off refusal was not verified.')
+
+
+def save(name, payload):
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=EVIDENCE, delete=False, encoding='utf-8') as handle:
+        temporary = Path(handle.name)
+        json.dump(payload, handle, indent=2)
+    os.replace(temporary, EVIDENCE/name)
+
+
 def deploy():
-    state=json.loads((EVIDENCE/'cloud-resources.json').read_text())
-    descriptor=json.loads((EVIDENCE/'image.json').read_text())
-    image,revision=descriptor['image'],descriptor['revision']
-    common=['run','deploy']
-    # First create the private worker with a non-working coordinator URL. No
-    # task is enqueued until the public API is configured and checked.
-    def current_url(name):
-        try:return cloud('run','services','describe',name,'--region='+REGION)['status']['url']
-        except RuntimeError as error:
-            if not any(mark in str(error).lower() for mark in ('not_found','not found','cannot find service')):raise
-            return 'https://unconfigured.run.app'
-    previous_api=current_url('pdf-to-pptx-api')
-    worker_env={'COORDINATOR_URL':previous_api,'SOURCE_REVISION':revision}
-    env=EVIDENCE/'worker-env.json';env.write_text(json.dumps(worker_env))
-    args=['cloud_worker:app','--app-dir','app','--host','0.0.0.0','--port','8080','--workers','1','--no-access-log']
-    cloud(*common,'pdf-to-pptx-worker','--region='+REGION,'--image='+image,'--service-account='+state['worker'],
-          '--no-allow-unauthenticated','--memory=4Gi','--cpu=2','--concurrency=1','--max-instances=2',
-          '--min-instances=0','--timeout=600','--execution-environment=gen2','--command=uvicorn','--args='+','.join(args),'--env-vars-file='+str(env))
-    worker=cloud('run','services','describe','pdf-to-pptx-worker','--region='+REGION)['status']['url']
-    cloud('run','services','add-iam-policy-binding','pdf-to-pptx-worker','--region='+REGION,
-          '--member=serviceAccount:'+state['invoker'],'--role=roles/run.invoker')
-    api_env={'JOB_BACKEND':'gcp','GOOGLE_CLOUD_PROJECT':PROJECT,'RESULT_BUCKET':PROJECT+'-results',
-             'DOWNLOAD_SIGNER':state['reader'],'CLOUD_REGION':REGION,'TASK_QUEUE':'convert','WORKER_URL':worker,
-             'TASK_INVOKER':state['invoker'],'MAINTENANCE_IDENTITY':state['scheduler'],'SERVICE_URL':previous_api,
-             'PUBLIC_URL':previous_api,'SOURCE_REVISION':revision,
-             'SOURCE_URL':'https://github.com/EthanDev/pdf-to-pptx/tree/'+revision}
-    env_api=EVIDENCE/'api-env.json';env_api.write_text(json.dumps(api_env))
-    cloud(*common,'pdf-to-pptx-api','--region='+REGION,'--image='+image,'--service-account='+state['api'],
-          '--allow-unauthenticated','--memory=1Gi','--cpu=1','--concurrency=20','--max-instances=3',
-          '--min-instances=0','--timeout=600','--execution-environment=gen2','--env-vars-file='+str(env_api),
-          '--set-secrets=API_TOKEN=pptx-api-token:'+state['secret_versions']['pptx-api-token']+',LINK_KEY=pptx-link-key:'+state['secret_versions']['pptx-link-key'])
-    api=cloud('run','services','describe','pdf-to-pptx-api','--region='+REGION)['status']['url']
-    cloud('run','services','update','pdf-to-pptx-api','--region='+REGION,'--update-env-vars=PUBLIC_URL='+api+',SERVICE_URL='+api)
-    cloud('run','services','update','pdf-to-pptx-worker','--region='+REGION,'--update-env-vars=COORDINATOR_URL='+api)
-    ensure(['scheduler','jobs','describe','pptx-maintenance','--location='+REGION],
-           ['scheduler','jobs','create','http','pptx-maintenance','--location='+REGION,'--schedule=* * * * *',
-            '--uri='+api+'/internal/maintenance','--http-method=POST',
-            '--oidc-service-account-email='+state['scheduler'],'--oidc-token-audience='+api,
-            '--attempt-deadline=300s'])
-    state.update(api_url=api,worker_url=worker,source_revision=revision,image=image)
-    (EVIDENCE/'cloud-resources.json').write_text(json.dumps(state,indent=2)+'\n')
-    print('Cloud Run services configured: '+api+'/mcp')
+    forward_guard()
+    stage, changed, paused_here = 'preflight', False, False
+    try:
+        state = json.loads((EVIDENCE/'cloud-resources.json').read_text())
+        descriptor = json.loads((EVIDENCE/'image.json').read_text())
+        verify_release(descriptor)
+        original_api, original_worker = describe(API), describe(WORKER)
+        route(original_api); route(original_worker)
+        base, worker_url = original_api['status']['url'], original_worker['status']['url']
+        if (value(original_worker, 'COORDINATOR_URL') != base or value(original_api, 'WORKER_URL') != worker_url
+                or value(original_api, 'ENABLE_POPPINS_JOBS') not in (None, 'false')):
+            raise RuntimeError('Only the known gate-off, stable-URL forward upgrade is supported.')
+        assert_idle(); empty_queue()
+        prior_queue = queue_state()
+        stage = 'pause queue'
+        if prior_queue == 'RUNNING':
+            paused_here = True
+            cloud('tasks', 'queues', 'pause', 'convert', '--location='+REGION)
+        if queue_state() != 'PAUSED':
+            raise RuntimeError('Queue pause was not observed.')
+        empty_queue(); assert_idle()
+        stage, changed = 'worker rollout', True
+        worker_changes = {'COORDINATOR_URL': base, 'SOURCE_REVISION': descriptor['revision']}
+        worker_revision = rollout(WORKER, descriptor, worker_changes, original_worker)
+        stage = 'gate-off API rollout'
+        api_changes = {'ENABLE_POPPINS_JOBS': 'false', 'SOURCE_REVISION': descriptor['revision'],
+                       'SOURCE_URL': SOURCE+'/tree/'+descriptor['revision'], 'WORKER_URL': worker_url,
+                       'PUBLIC_URL': base, 'SERVICE_URL': base}
+        api_revision = rollout(API, descriptor, api_changes, original_api)
+        stage = 'live gate-off verification'
+        verify_revision(WORKER, worker_revision, descriptor, worker_changes, original_worker)
+        verify_revision(API, api_revision, descriptor, api_changes, original_api)
+        state.update(api_url=base, worker_url=worker_url, source_revision=descriptor['revision'], image=descriptor['image'])
+        mcp_gate_off(state, descriptor)
+        empty_queue(); assert_idle()
+        save('cloud-resources.json', state)
+        save('forward-upgrade.json', {'stage': 'gated', 'descriptor': descriptor, 'api_revision': api_revision,
+             'worker_revision': worker_revision, 'api_url': base, 'worker_url': worker_url, 'staged_at': time.time()})
+        stage = 'restore queue'
+        if paused_here:
+            cloud('tasks', 'queues', 'resume', 'convert', '--location='+REGION)
+        if queue_state() != prior_queue:
+            raise RuntimeError('Queue state restoration was not observed.')
+        print('Gate-off forward upgrade verified. Run check_live.py mcp (explicit preserve), then enable-poppins.')
+    except Exception:
+        if paused_here and not changed:
+            try:
+                cloud('tasks', 'queues', 'resume', 'convert', '--location='+REGION)
+            except Exception:
+                raise RuntimeError('Forward upgrade stopped before rollout; queue restoration failed. Inspect queue state; no services were deliberately changed.') from None
+        recovery = 'Services may have changed; inspect live revisions. No automatic rollback or Poppins enable was attempted.' if changed else 'No service rollout was attempted.'
+        raise RuntimeError('Forward upgrade stopped at '+stage+'. '+recovery+' Private details withheld.') from None
+
+
+def preserve_proof(marker, state):
+    proof = json.loads((EVIDENCE/'live-mcp-proof.json').read_text())
+    if proof.get('status') != 'pass' or proof.get('source_revision') != marker['descriptor']['revision'] or proof.get('endpoint') != state['api_url']+'/mcp':
+        raise RuntimeError('A matching successful preserve live check is required.')
+    jid = proof.get('converted_job', '')
+    if not re.fullmatch(r'[0-9a-f]{12}', jid):
+        raise RuntimeError('Invalid live check job reference.')
+    job = firestore_db().document('jobs/'+jid).get(timeout=30).to_dict()
+    if (not job or job.get('state') != 'done' or job.get('font_policy', 'preserve') != 'preserve'
+            or job.get('created_at', 0) < marker['staged_at']):
+        raise RuntimeError('The preserve smoke must be fresh and complete on this staged release.')
+
+
+def default_poppins_smoke(state):
+    token = private_value('secrets', 'versions', 'access', state['secret_versions']['pptx-api-token'], '--secret=pptx-api-token')
+    with httpx.Client(timeout=30, trust_env=False, follow_redirects=False,
+                      headers={'Authorization': 'Bearer '+token, 'Accept': 'application/json, text/event-stream'}) as http:
+        result = rpc(http, state['api_url'], 'tools/call', {'name': 'convert_pdf', 'arguments':
+            {'url': 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf', 'wait_seconds': 0}})
+        for _ in range(120):
+            if result.get('isError'):
+                raise RuntimeError('Default Poppins live conversion failed.')
+            job = result.get('structuredContent', {})
+            if job.get('state') == 'done':
+                if job.get('report', {}).get('font_policy') != 'poppins':
+                    raise RuntimeError('Default live conversion did not report Poppins.')
+                return {'job_id': job['job_id'], 'font_policy': 'poppins', 'status': 'pass'}
+            if job.get('state') == 'failed' or not re.fullmatch(r'[0-9a-f]{12}', job.get('job_id', '')):
+                raise RuntimeError('Default Poppins live conversion did not complete.')
+            time.sleep(2)
+            result = rpc(http, state['api_url'], 'tools/call', {'name': 'job_status', 'arguments': {'job_id': job['job_id']}})
+    raise RuntimeError('Default Poppins live conversion timed out.')
+
+
+def enable_poppins():
+    forward_guard()
+    stage = 'enable preflight'
+    try:
+        marker = json.loads((EVIDENCE/'forward-upgrade.json').read_text())
+        state = json.loads((EVIDENCE/'cloud-resources.json').read_text())
+        descriptor = json.loads((EVIDENCE/'image.json').read_text())
+        if marker.get('stage') != 'gated' or marker.get('descriptor') != descriptor or state.get('source_revision') != descriptor['revision'] or state.get('image') != descriptor['image']:
+            raise RuntimeError('A matching verified gate-off stage is required.')
+        verify_release(descriptor)
+        api, worker = describe(API), describe(WORKER)
+        route(api, marker['api_url'], marker['api_revision']); route(worker, marker['worker_url'], marker['worker_revision'])
+        for name, resource, revision in ((API, api, marker['api_revision']), (WORKER, worker, marker['worker_revision'])):
+            verify_revision(name, revision, descriptor, {}, resource)
+        if value(api, 'ENABLE_POPPINS_JOBS') != 'false' or value(api, 'WORKER_URL') != marker['worker_url'] or value(worker, 'COORDINATOR_URL') != marker['api_url'] or queue_state() != 'RUNNING':
+            raise RuntimeError('Live stage or queue is not ready for release.')
+        mcp_gate_off(state, descriptor)
+        preserve_proof(marker, state)
+        assert_idle(); empty_queue()
+        # From this point a traffic update can expose Poppins. Never roll back
+        # automatically, including when the update or following checks time out.
+        marker.update(stage='enable-in-progress')
+        save('forward-upgrade.json', marker)
+        stage = 'gate-on API rollout'
+        api_revision = rollout(API, descriptor, {'ENABLE_POPPINS_JOBS': 'true'}, api)
+        route(describe(WORKER), marker['worker_url'], marker['worker_revision'])
+        stage = 'default Poppins smoke'
+        proof = default_poppins_smoke(state)
+        marker.update(stage='enabled', api_revision=api_revision, default_poppins_smoke=proof)
+        save('forward-upgrade.json', marker)
+        print('Poppins public default enabled and live default conversion verified. Pre-protocol rollback is forbidden while Poppins work may exist.')
+    except Exception:
+        raise RuntimeError('Poppins release stopped at '+stage+'. Gate may be enabled if rollout started; inspect revisions. Do not downgrade or retry blindly; retain compatible services. Private details withheld.') from None
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['prepare','build','deploy'])
+    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['prepare','build','deploy','enable-poppins'])
     EVIDENCE.mkdir(parents=True,exist_ok=True)
-    {'prepare':prepare,'build':build,'deploy':deploy}[parser.parse_args().action]()
+    try:
+        {'prepare':prepare,'build':build,'deploy':deploy,'enable-poppins':enable_poppins}[parser.parse_args().action]()
+    except Exception as error:
+        # Provider and transport exceptions can embed credentials or private URLs.
+        if isinstance(error, RuntimeError) and str(error).startswith(('deployment safety gate:', 'Forward upgrade stopped', 'Poppins release stopped')):
+            print(str(error), file=sys.stderr)
+        else:
+            print('Deployment action failed; private details withheld. Inspect the recorded stage and live state before retrying.', file=sys.stderr)
+        raise SystemExit(1)

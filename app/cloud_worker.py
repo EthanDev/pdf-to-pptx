@@ -1,12 +1,14 @@
 """Private Cloud Tasks worker. The runtime identity has no project roles."""
 import asyncio
 import ctypes
+import hmac
 import json
 import logging
 import multiprocessing
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import sys
 import tempfile
@@ -20,6 +22,7 @@ import httpx
 
 import convert_worker
 import fetch
+from cloud_state import FONT_POLICY_PROTOCOL, font_policy_ack
 
 for name in ('httpx', 'httpx2', 'httpcore', 'google'):
     logging.getLogger(name).setLevel(logging.WARNING)
@@ -59,17 +62,40 @@ def attempt(jid, credential, coordinator, directory, expected_parent):
             response.raise_for_status()
             return response.json()
         try:
-            claim = post('claim', {}, credential)
-            if claim['terminal']:
+            claim_token = credential
+            nonce = secrets.token_hex(16)
+            claim = post('claim', {'font_policy_protocol': FONT_POLICY_PROTOCOL,
+                                   'font_policy_nonce': nonce}, claim_token)
+            if not isinstance(claim, dict):
+                raise RuntimeError('Invalid claim response')
+            # An old coordinator may already have allocated an attempt before
+            # omitting the acknowledgement. Release it for retry, but never
+            # fetch or convert until the acknowledgement has been verified.
+            if claim.get('terminal') is False:
+                candidate, attempt_token = claim.get('attempt_id'), claim.get('credential')
+                if (isinstance(candidate, str) and re.fullmatch(r'[0-9a-f]{32}', candidate)
+                        and isinstance(attempt_token, str) and re.fullmatch(r'[0-9a-f]{64}', attempt_token)):
+                    aid, credential = candidate, attempt_token
+            terminal = claim.get('terminal')
+            font_policy = claim.get('font_policy')
+            ack = claim.get('font_policy_ack')
+            if (type(terminal) is not bool or font_policy not in ('preserve', 'poppins')
+                    or claim.get('font_policy_protocol') != FONT_POLICY_PROTOCOL
+                    or claim.get('font_policy_nonce') != nonce
+                    or not isinstance(ack, str) or not re.fullmatch(r'[0-9a-f]{64}', ack)
+                    or (not terminal and not aid)
+                    or not hmac.compare_digest(ack, font_policy_ack(claim_token, jid, aid if not terminal else '',
+                                                                  terminal, font_policy, nonce))):
+                raise RuntimeError('Unverified claim response')
+            if terminal:
                 return
-            aid, credential = claim['attempt_id'], claim['credential']
             signal.alarm(max(1, int(claim.get('budget', 300))))
             limits = claim['limits'] | {'parent_death': True, 'expected_parent': os.getpid()}
             root = Path(directory)
             data, name = fetch.fetch_pdf(claim['url'], max_bytes=int(limits['max_pdf_mb']*1_000_000))
             (root/'in.pdf').write_bytes(data)
             del data
-            process = multiprocessing.get_context('spawn').Process(target=convert_worker.run, args=(directory, limits))
+            process = multiprocessing.get_context('spawn').Process(target=convert_worker.run, args=(directory, limits, font_policy))
             process.start()
             try:
                 process.join(limits['convert_timeout_s'])
