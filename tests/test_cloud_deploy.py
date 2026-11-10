@@ -101,7 +101,9 @@ class FakeCloud:
             s['spec']['template']['spec']['containers'][0]['env']=list(env.values())
             revision=name+'-r'+str(generation)
             s['metadata']['generation']=generation;s['status']['observedGeneration']=generation
-            s['status']['latestCreatedRevisionName']=s['status']['latestReadyRevisionName']=revision
+            # Like live Cloud Run, a no-traffic revision is created Ready but the
+            # service keeps reporting the routed revision as latestReady.
+            s['status']['latestCreatedRevisionName']=revision
             self.revisions[revision]={'spec':copy.deepcopy(s['spec']['template']['spec']),
                 'status':{'imageDigest':DESCRIPTOR['image'],'conditions':[{'type':'Ready','status':'True'}]}}
             return {}
@@ -109,6 +111,7 @@ class FakeCloud:
             name=args[3];revision=next(v.split('=',1)[1].rsplit('=',1)[0] for v in args if v.startswith('--to-revisions='))
             self.services[name]['status']['traffic']=[{'revisionName':revision,'percent':100}]
             self.services[name]['spec']['traffic']=[{'revisionName':revision,'percent':100}]
+            self.services[name]['status']['latestReadyRevisionName']=revision
             return {}
         if args[:3]==('tasks','queues','describe'):return {'state':self.queue}
         if args[:3]==('tasks','queues','pause'):self.queue='PAUSED';return {}

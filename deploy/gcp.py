@@ -302,8 +302,10 @@ def rollout(name, descriptor, changes, previous):
     # No-traffic deployment must not alter existing service routing or tags.
     route(staged, previous['status']['url'], route(previous))
     revision = staged['status'].get('latestCreatedRevisionName')
-    if not revision or staged['status'].get('latestReadyRevisionName') != revision:
-        raise RuntimeError('Staged revision is not the latest Ready revision.')
+    # A no-traffic revision can be Ready while the service keeps reporting the
+    # routed revision as latestReady, so judge readiness on the revision itself.
+    if not revision or revision == route(previous):
+        raise RuntimeError('No new staged revision was created.')
     actual = cloud('run', 'revisions', 'describe', revision, '--region='+REGION)
     ready(actual)
     if actual.get('status', {}).get('imageDigest') != descriptor['image']:
