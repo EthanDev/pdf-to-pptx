@@ -167,7 +167,7 @@ def deploy():
     def current_url(name):
         try:return cloud('run','services','describe',name,'--region='+REGION)['status']['url']
         except RuntimeError as error:
-            if not any(mark in str(error).lower() for mark in ('not_found','not found')):raise
+            if not any(mark in str(error).lower() for mark in ('not_found','not found','cannot find service')):raise
             return 'https://unconfigured.run.app'
     previous_api=current_url('pdf-to-pptx-api')
     worker_env={'COORDINATOR_URL':previous_api,'SOURCE_REVISION':revision}
