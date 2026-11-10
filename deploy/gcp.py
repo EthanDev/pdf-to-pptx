@@ -1,6 +1,7 @@
 """Idempotent setup for this service's separately approved Google Cloud project."""
 import argparse
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -61,8 +62,14 @@ def ensure_secret(name, api):
 def prepare():
     project=cloud('projects','describe',PROJECT)
     assert project['projectNumber']=='497674931375', 'Unexpected project identity'
+    accepted_org_risk = False
     if project.get('parent'):
-        raise RuntimeError('Inherited organization logging/IAM must be inspected before release.')
+        if os.environ.get('ACCEPT_INHERITED_ORG_RISK') != '1':
+            raise RuntimeError('Inherited organization logging/IAM must be inspected before release. '
+                               'If the owner accepts that risk, rerun with ACCEPT_INHERITED_ORG_RISK=1.')
+        accepted_org_risk = True
+        print('WARNING: owner accepted un-inspected inherited organization logging/IAM (parent '
+              + project['parent']['type'] + '/' + str(project['parent']['id']) + ').')
     accounts=cloud('billing','accounts','list','--filter=open=true')
     if not cloud('billing','projects','describe',PROJECT)['billingEnabled']:
         if len(accounts)!=1:
@@ -119,7 +126,8 @@ def prepare():
     flag='--update-exclusion=' if any(e['name']=='pptx-request-privacy' for e in sink.get('exclusions',[])) else '--add-exclusion='
     cloud('logging','sinks','update','_Default',flag+'name=pptx-request-privacy,filter=resource.type="cloud_run_revision" AND log_id("run.googleapis.com/requests")')
     state={'project':PROJECT,'region':REGION,'api':api,'worker':worker,'invoker':invoker,
-           'reader':reader,'scheduler':scheduler,'builder':builder,'secret_versions':secret_versions}
+           'reader':reader,'scheduler':scheduler,'builder':builder,'secret_versions':secret_versions,
+           'accepted_inherited_org_risk':accepted_org_risk}
     (EVIDENCE/'cloud-resources.json').write_text(json.dumps(state,indent=2)+'\n')
     print('Prepared isolated service resources. Worker identity was granted no roles.')
 
