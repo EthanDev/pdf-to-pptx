@@ -1,13 +1,14 @@
 import asyncio, base64, contextlib, functools, hashlib, hmac, logging, os, re, time
 from typing import Any, Literal
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 import jobs
 import fetch
+from ui import UI_HTML
 
 TOKEN = os.environ.get("API_TOKEN", "")
 if len(TOKEN) < 24: raise SystemExit("Set API_TOKEN to a long random secret (24+ characters).")
@@ -115,6 +116,14 @@ class ConvertReq(BaseModel):
 
 @app.get("/health")
 async def health(): return {"ok": True}
+
+@app.get("/ui", response_class=HTMLResponse)
+async def ui():
+    return HTMLResponse(UI_HTML, headers={
+        "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+    })
 
 @app.post("/convert", status_code=202)
 def convert_start(req: ConvertReq, authorization: str | None = Header(None)):

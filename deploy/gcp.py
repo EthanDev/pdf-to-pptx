@@ -400,6 +400,12 @@ def deploy():
         verify_revision(API, api_revision, descriptor, api_changes, original_api)
         state.update(api_url=base, worker_url=worker_url, source_revision=descriptor['revision'], image=descriptor['image'])
         if already_enabled:
+            stage = 'restore queue'
+            if paused_here:
+                cloud('tasks', 'queues', 'resume', 'convert', '--location='+REGION)
+            if queue_state() != prior_queue:
+                raise RuntimeError('Queue state restoration was not observed.')
+            stage = 'live verification'
             proof = default_poppins_smoke(state)
             marker_payload = {'stage': 'enabled', 'descriptor': descriptor, 'api_revision': api_revision,
                               'worker_revision': worker_revision, 'api_url': base, 'worker_url': worker_url,
@@ -412,11 +418,12 @@ def deploy():
         empty_queue(); assert_idle()
         save('cloud-resources.json', state)
         save('forward-upgrade.json', marker_payload)
-        stage = 'restore queue'
-        if paused_here:
-            cloud('tasks', 'queues', 'resume', 'convert', '--location='+REGION)
-        if queue_state() != prior_queue:
-            raise RuntimeError('Queue state restoration was not observed.')
+        if not already_enabled:
+            stage = 'restore queue'
+            if paused_here:
+                cloud('tasks', 'queues', 'resume', 'convert', '--location='+REGION)
+            if queue_state() != prior_queue:
+                raise RuntimeError('Queue state restoration was not observed.')
         if already_enabled:
             print('Steady-state forward upgrade verified with Poppins enabled.')
         else:
@@ -505,7 +512,11 @@ def enable_drive():
     drive_reader = state.get('drive_reader') or ('pptx-drive-reader@'+PROJECT+'.iam.gserviceaccount.com')
     cloud('run', 'services', 'update', API, '--region='+REGION,
           '--update-env-vars=ENABLE_DRIVE_READER=true,DRIVE_READER_SERVICE_ACCOUNT='+drive_reader)
-    print('Enabled Shared Drive reader on API using '+drive_reader+'. Grant this account Viewer access on the Shared Drive.')
+    revision = describe(API)['status'].get('latestCreatedRevisionName')
+    if not revision:
+        raise RuntimeError('Could not determine newly created API revision.')
+    cloud('run', 'services', 'update-traffic', API, '--region='+REGION, '--to-revisions='+revision+'=100')
+    print('Enabled Shared Drive reader on API revision '+revision+' using '+drive_reader+'. Grant this account Viewer access on the Shared Drive.')
 
 
 if __name__=='__main__':

@@ -259,15 +259,34 @@ class ForwardRelease(unittest.TestCase):
     def test_steady_state_deploy_preserves_enabled_poppins(self):
         cloud=FakeCloud()
         cloud.services[gcp.API]['spec']['template']['spec']['containers'][0]['env'].append({'name':'ENABLE_POPPINS_JOBS','value':'true'})
-        with self.setup(cloud) as (c,evidence,idle,gate),patch.object(gcp,'default_poppins_smoke',return_value={'status':'pass','font_policy':'poppins'}) as smoke:
+        events=[]
+        original_call=cloud.__call__
+        def tracked(*args,**kwargs):
+            if args[:3]==('tasks','queues','resume'):events.append('resume')
+            return original_call(*args,**kwargs)
+        with self.setup(cloud) as (c,evidence,idle,gate),patch.object(gcp,'cloud',side_effect=tracked),patch.object(gcp,'default_poppins_smoke',side_effect=lambda s:(events.append('smoke') or {'status':'pass','font_policy':'poppins'})) as smoke:
             gcp.deploy()
             deploys=[call for call in c.calls if call[:2]==('run','deploy')]
             self.assertEqual([call[2] for call in deploys],[gcp.WORKER,gcp.API])
             self.assertIn('ENABLE_POPPINS_JOBS=true',str(deploys[1]))
             gate.assert_not_called()
             smoke.assert_called_once()
+            self.assertEqual(events,['resume','smoke'])
             self.assertEqual(c.queue,'RUNNING')
             self.assertEqual(json.loads((evidence/'forward-upgrade.json').read_text())['stage'],'enabled')
+
+    def test_enable_drive_routes_traffic_to_new_revision(self):
+        calls=[]
+        def fake_cloud(*args,**kwargs):
+            calls.append(args)
+            if args[:3]==('run','services','describe'):
+                return {'status':{'latestCreatedRevisionName':'pdf-to-pptx-api-00009-abc'}}
+            return {}
+        with tempfile.TemporaryDirectory() as directory,patch.object(gcp,'EVIDENCE',Path(directory)),patch.object(gcp,'cloud',side_effect=fake_cloud):
+            (Path(directory)/'cloud-resources.json').write_text(json.dumps({'drive_reader':'dr@example.invalid'}))
+            gcp.enable_drive()
+        self.assertTrue(any(c[:3]==('run','services','update') and 'ENABLE_DRIVE_READER=true' in str(c) for c in calls))
+        self.assertIn(('run','services','update-traffic',gcp.API,'--region='+gcp.REGION,'--to-revisions=pdf-to-pptx-api-00009-abc=100'),calls)
 
 
 if __name__=='__main__':unittest.main()

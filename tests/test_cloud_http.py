@@ -153,5 +153,14 @@ class HTTP(unittest.TestCase):
             response=self.client.get('/jobs/'+'a'*12,headers=AUTH)
             self.assertEqual(response.status_code,503);self.assertNotIn('private-test',response.text)
 
+    def test_ui_page_is_public_static_and_does_not_leak_token(self):
+        response=self.client.get('/ui')
+        self.assertEqual(response.status_code,200)
+        self.assertIn('text/html',response.headers['content-type'])
+        self.assertEqual(response.headers.get('cache-control'),'no-store')
+        self.assertEqual(response.headers.get('x-frame-options'),'DENY')
+        self.assertIn('Convert to PowerPoint',response.text)
+        self.assertNotIn('0'*24,response.text)
+
 
 if __name__=='__main__':unittest.main()
