@@ -95,7 +95,7 @@ def prepare():
     lifecycle.write_text(json.dumps({'rule':[{'action':{'type':'Delete'},'condition':{'age':8}}]}))
     cloud('storage','buckets','update','gs://'+PROJECT+'-results','--lifecycle-file='+str(lifecycle))
     cloud('storage','buckets','add-iam-policy-binding','gs://'+PROJECT+'-results',
-          '--member=serviceAccount:'+api,'--role=roles/storage.objectUser')
+          '--member=serviceAccount:'+api,'--role=roles/storage.objectUser','--condition=None')
     for name,permissions in [('pptxSigner','iam.serviceAccounts.signBlob'),('pptxFinalReader','storage.objects.get')]:
         ensure(['iam','roles','describe',name], ['iam','roles','create',name,'--title='+name,'--permissions='+permissions,'--stage=GA'])
     cloud('iam','service-accounts','add-iam-policy-binding',reader,
@@ -121,7 +121,7 @@ def prepare():
     cloud('artifacts','repositories','add-iam-policy-binding','pptx','--location='+REGION,
           '--member=serviceAccount:'+builder,'--role=roles/artifactregistry.writer')
     cloud('storage','buckets','add-iam-policy-binding','gs://'+PROJECT+'-build',
-          '--member=serviceAccount:'+builder,'--role=roles/storage.objectViewer')
+          '--member=serviceAccount:'+builder,'--role=roles/storage.objectViewer','--condition=None')
     role(builder,'roles/logging.logWriter')
     secret_versions={name:ensure_secret(name,api) for name in ('pptx-api-token','pptx-link-key')}
     # Query credentials on compatibility download routes must not be retained or
