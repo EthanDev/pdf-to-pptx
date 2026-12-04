@@ -158,6 +158,10 @@ def convert(pdf: bytes, max_pages: int = 200, dpi: int = 144, *, max_page_pt: fl
                 f.bold = bool(sp["flags"] & 16) or bool(re.search(r"bold|black|heavy", sp["font"], re.I))
                 f.italic = bool(sp["flags"] & 2) or bool(re.search(r"italic|oblique", sp["font"], re.I))
                 f.color.rgb = _rgb(sp["color"])
+                alpha = sp.get("alpha", 255)
+                if 0 <= alpha < 255:
+                    from fonts import apply_text_alpha
+                    apply_text_alpha(run, alpha)
             rep["text_boxes"] += 1
     rep["fonts"] = sorted(fonts)
     if fonts and font_policy == 'preserve': rep["warnings"].append("Fonts are not embedded: install " + ", ".join(sorted(fonts)[:6]) + (" and others" if len(fonts) > 6 else "") + " on the computer that opens the file, or PowerPoint substitutes another font.")

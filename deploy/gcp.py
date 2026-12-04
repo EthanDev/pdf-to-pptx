@@ -80,11 +80,11 @@ def prepare():
         if len(accounts)!=1:
             raise RuntimeError('Choose a billing account; multiple accounts are available.')
         cloud('billing','projects','link',PROJECT,'--billing-account='+accounts[0]['name'].split('/')[-1])
-    apis=['run','firestore','storage','cloudtasks','cloudscheduler','secretmanager','artifactregistry','cloudbuild','iamcredentials','logging','monitoring']
+    apis=['run','firestore','storage','cloudtasks','cloudscheduler','secretmanager','artifactregistry','cloudbuild','iamcredentials','logging','monitoring','drive']
     cloud('services','enable',*[name+'.googleapis.com' for name in apis])
     ensure(['firestore','databases','describe','--database=(default)'],
            ['firestore','databases','create','--database=(default)','--location='+REGION,'--type=firestore-native'])
-    api,worker,invoker,reader,scheduler,builder=[identity('pptx-'+name) for name in ('api','worker','task','reader','scheduler','build')]
+    api,worker,invoker,reader,scheduler,builder,drive_reader=[identity('pptx-'+name) for name in ('api','worker','task','reader','scheduler','build','drive-reader')]
     for suffix in ('results','build'):
         bucket='gs://'+PROJECT+'-'+suffix
         ensure(['storage','buckets','describe',bucket],
@@ -103,6 +103,11 @@ def prepare():
     condition="expression=resource.name.startsWith('projects/_/buckets/"+PROJECT+"-results/objects/final/'),title=final_objects_only"
     cloud('storage','buckets','add-iam-policy-binding','gs://'+PROJECT+'-results',
           '--member=serviceAccount:'+reader,'--role=projects/'+PROJECT+'/roles/pptxFinalReader','--condition='+condition)
+    input_condition="expression=resource.name.startsWith('projects/_/buckets/"+PROJECT+"-results/objects/inputs/'),title=input_objects_only"
+    cloud('storage','buckets','add-iam-policy-binding','gs://'+PROJECT+'-results',
+          '--member=serviceAccount:'+reader,'--role=projects/'+PROJECT+'/roles/pptxFinalReader','--condition='+input_condition)
+    cloud('iam','service-accounts','add-iam-policy-binding',drive_reader,
+          '--member=serviceAccount:'+api,'--role=roles/iam.serviceAccountTokenCreator')
     role(api,'roles/datastore.user');role(api,'roles/cloudtasks.enqueuer')
     cloud('iam','service-accounts','add-iam-policy-binding',invoker,
           '--member=serviceAccount:'+api,'--role=roles/iam.serviceAccountUser')
@@ -131,8 +136,8 @@ def prepare():
     flag='--update-exclusion=' if any(e['name']=='pptx-request-privacy' for e in sink.get('exclusions',[])) else '--add-exclusion='
     cloud('logging','sinks','update','_Default',flag+'name=pptx-request-privacy,filter=resource.type="cloud_run_revision" AND log_id("run.googleapis.com/requests")')
     state={'project':PROJECT,'region':REGION,'api':api,'worker':worker,'invoker':invoker,
-           'reader':reader,'scheduler':scheduler,'builder':builder,'secret_versions':secret_versions,
-           'accepted_inherited_org_risk':accepted_org_risk}
+           'reader':reader,'scheduler':scheduler,'builder':builder,'drive_reader':drive_reader,
+           'secret_versions':secret_versions,'accepted_inherited_org_risk':accepted_org_risk}
     (EVIDENCE/'cloud-resources.json').write_text(json.dumps(state,indent=2)+'\n')
     print('Prepared isolated service resources. Worker identity was granted no roles.')
 
@@ -367,9 +372,11 @@ def deploy():
         original_api, original_worker = describe(API), describe(WORKER)
         route(original_api); route(original_worker)
         base, worker_url = original_api['status']['url'], original_worker['status']['url']
+        poppins_mode = value(original_api, 'ENABLE_POPPINS_JOBS')
         if (value(original_worker, 'COORDINATOR_URL') != base or value(original_api, 'WORKER_URL') != worker_url
-                or value(original_api, 'ENABLE_POPPINS_JOBS') not in (None, 'false')):
-            raise RuntimeError('Only the known gate-off, stable-URL forward upgrade is supported.')
+                or poppins_mode not in (None, 'false', 'true')):
+            raise RuntimeError('Only the known gate-off or steady-state, stable-URL forward upgrade is supported.')
+        already_enabled = poppins_mode == 'true'
         assert_idle(); empty_queue()
         prior_queue = queue_state()
         stage = 'pause queue'
@@ -382,26 +389,38 @@ def deploy():
         stage, changed = 'worker rollout', True
         worker_changes = {'COORDINATOR_URL': base, 'SOURCE_REVISION': descriptor['revision']}
         worker_revision = rollout(WORKER, descriptor, worker_changes, original_worker)
-        stage = 'gate-off API rollout'
-        api_changes = {'ENABLE_POPPINS_JOBS': 'false', 'SOURCE_REVISION': descriptor['revision'],
+        stage = 'enabled API rollout' if already_enabled else 'gate-off API rollout'
+        api_changes = {'ENABLE_POPPINS_JOBS': 'true' if already_enabled else 'false',
+                       'SOURCE_REVISION': descriptor['revision'],
                        'SOURCE_URL': SOURCE+'/tree/'+descriptor['revision'], 'WORKER_URL': worker_url,
                        'PUBLIC_URL': base, 'SERVICE_URL': base}
         api_revision = rollout(API, descriptor, api_changes, original_api)
-        stage = 'live gate-off verification'
+        stage = 'live verification' if already_enabled else 'live gate-off verification'
         verify_revision(WORKER, worker_revision, descriptor, worker_changes, original_worker)
         verify_revision(API, api_revision, descriptor, api_changes, original_api)
         state.update(api_url=base, worker_url=worker_url, source_revision=descriptor['revision'], image=descriptor['image'])
-        mcp_gate_off(state, descriptor)
+        if already_enabled:
+            proof = default_poppins_smoke(state)
+            marker_payload = {'stage': 'enabled', 'descriptor': descriptor, 'api_revision': api_revision,
+                              'worker_revision': worker_revision, 'api_url': base, 'worker_url': worker_url,
+                              'staged_at': time.time(), 'default_poppins_smoke': proof}
+        else:
+            mcp_gate_off(state, descriptor)
+            marker_payload = {'stage': 'gated', 'descriptor': descriptor, 'api_revision': api_revision,
+                              'worker_revision': worker_revision, 'api_url': base, 'worker_url': worker_url,
+                              'staged_at': time.time()}
         empty_queue(); assert_idle()
         save('cloud-resources.json', state)
-        save('forward-upgrade.json', {'stage': 'gated', 'descriptor': descriptor, 'api_revision': api_revision,
-             'worker_revision': worker_revision, 'api_url': base, 'worker_url': worker_url, 'staged_at': time.time()})
+        save('forward-upgrade.json', marker_payload)
         stage = 'restore queue'
         if paused_here:
             cloud('tasks', 'queues', 'resume', 'convert', '--location='+REGION)
         if queue_state() != prior_queue:
             raise RuntimeError('Queue state restoration was not observed.')
-        print('Gate-off forward upgrade verified. Run check_live.py mcp (explicit preserve), then enable-poppins.')
+        if already_enabled:
+            print('Steady-state forward upgrade verified with Poppins enabled.')
+        else:
+            print('Gate-off forward upgrade verified. Run check_live.py mcp (explicit preserve), then enable-poppins.')
     except Exception:
         if paused_here and not changed:
             try:
@@ -481,11 +500,19 @@ def enable_poppins():
         raise RuntimeError('Poppins release stopped at '+stage+'. Gate may be enabled if rollout started; inspect revisions. Do not downgrade or retry blindly; retain compatible services. Private details withheld.') from None
 
 
+def enable_drive():
+    state = json.loads((EVIDENCE/'cloud-resources.json').read_text())
+    drive_reader = state.get('drive_reader') or ('pptx-drive-reader@'+PROJECT+'.iam.gserviceaccount.com')
+    cloud('run', 'services', 'update', API, '--region='+REGION,
+          '--update-env-vars=ENABLE_DRIVE_READER=true,DRIVE_READER_SERVICE_ACCOUNT='+drive_reader)
+    print('Enabled Shared Drive reader on API using '+drive_reader+'. Grant this account Viewer access on the Shared Drive.')
+
+
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['prepare','build','deploy','enable-poppins'])
+    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['prepare','build','deploy','enable-poppins','enable-drive'])
     EVIDENCE.mkdir(parents=True,exist_ok=True)
     try:
-        {'prepare':prepare,'build':build,'deploy':deploy,'enable-poppins':enable_poppins}[parser.parse_args().action]()
+        {'prepare':prepare,'build':build,'deploy':deploy,'enable-poppins':enable_poppins,'enable-drive':enable_drive}[parser.parse_args().action]()
     except Exception as error:
         # Provider and transport exceptions can embed credentials or private URLs.
         if isinstance(error, RuntimeError) and str(error).startswith(('deployment safety gate:', 'Forward upgrade stopped', 'Poppins release stopped')):

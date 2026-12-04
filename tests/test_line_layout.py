@@ -315,5 +315,54 @@ class LineLayoutTests(unittest.TestCase):
             self.assertEqual(run.text, 'TRACKED')
             self.assertGreater(int(run._r.get_or_add_rPr().get('spc')), 0)
 
+    def test_word_gap_spaces_preserved_and_negative_tracking_clamped(self):
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=400, height=160)
+            size = 12.0
+            x = 20.0
+            mono_font = pymupdf.Font(fontfile=str(face_for('IBM Plex Mono')))
+            for word in ('AI', 'DISCOVERY', 'AUDIT', '·', '3', 'TOPICS'):
+                page.insert_text((x, 50), word, fontname='plex', fontfile=str(face_for('IBM Plex Mono')), fontsize=size)
+                x += mono_font.text_length(word, fontsize=size) + size * 0.30
+            # Style-transition within one word (< 0.10 * size gap) must not add a space.
+            page.insert_text((20, 90), 'foo', fontname='helv', fontsize=12)
+            foo_w = pymupdf.get_text_length('foo', fontname='helv', fontsize=12)
+            page.insert_text((20 + foo_w + 0.4, 90), 'bar', fontname='hebo', fontsize=12)
+            data, report = convert.convert(doc.tobytes(), dpi=36, font_policy='poppins')
+        self.assertFalse(any(d['overflow_count'] for d in report['layout_diagnostics']))
+        boxes = [s for s in Presentation(io.BytesIO(data)).slides[0].shapes if s.has_text_frame]
+        texts = [b.text for b in boxes]
+        self.assertIn('AI DISCOVERY AUDIT · 3 TOPICS', texts)
+        self.assertIn('foobar', texts)
+        # Negative IBM Plex Mono tracking is clamped to >= -0.05 * size.
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=200, height=100)
+            prs = Presentation()
+            slide = prs.slides.add_slide(prs.slide_layouts[6])
+            mono = {'text': 'AI DISCOVERY', 'origin': (20, 50), 'bbox': (20, 40, 25, 53),
+                    'font': 'IBMPlexMono-Regular', 'flags': 8, 'color': 0, 'size': 10}
+            add_lines(slide, page, [(pymupdf.Rect(mono['bbox']), [mono])], 1, 0, 0, set(), set())
+            run = slide.shapes[0].text_frame.paragraphs[0].runs[0]
+            spc = int(run._r.get_or_add_rPr().get('spc', '0'))
+            self.assertGreaterEqual(spc, -50)
+
+    def test_text_alpha_preserved_for_semitransparent_runs(self):
+        ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=300, height=120)
+            page.insert_text((20, 40), 'Muted secondary text', fontsize=12, color=(0.2, 0.2, 0.2), fill_opacity=0.5)
+            page.insert_text((20, 80), 'Opaque primary text', fontsize=12, color=(0.2, 0.2, 0.2))
+            pdf = doc.tobytes()
+        for policy in ('poppins', 'preserve'):
+            with self.subTest(policy=policy):
+                data, _ = convert.convert(pdf, dpi=36, font_policy=policy)
+                boxes = {s.text: s for s in Presentation(io.BytesIO(data)).slides[0].shapes if s.has_text_frame}
+                muted_run = boxes['Muted secondary text'].text_frame.paragraphs[0].runs[0]
+                opaque_run = boxes['Opaque primary text'].text_frame.paragraphs[0].runs[0]
+                alpha_node = muted_run._r.find('a:rPr/a:solidFill/a:srgbClr/a:alpha', ns)
+                self.assertIsNotNone(alpha_node)
+                self.assertAlmostEqual(int(alpha_node.get('val')) / 100000, 0.5, delta=0.02)
+                self.assertIsNone(opaque_run._r.find('a:rPr/a:solidFill/a:srgbClr/a:alpha', ns))
+
 if __name__ == '__main__':
     unittest.main()

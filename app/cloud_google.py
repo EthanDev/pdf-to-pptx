@@ -62,6 +62,12 @@ class Objects:
         blob = self.bucket.get_blob(key, timeout=20)
         return None if blob is None else {'generation': int(blob.generation), 'size': int(blob.size), 'md5': blob.md5_hash}
 
+    def put_input(self, key, data):
+        blob = self.bucket.blob(key)
+        blob.metadata = {'temporary': 'true'}
+        blob.upload_from_string(data, content_type='application/pdf', if_generation_match=0, timeout=30)
+        return {'generation': int(blob.generation), 'size': int(blob.size), 'md5': blob.md5_hash}
+
     def session(self, key, size):
         blob = self.bucket.blob(key)
         blob.metadata = {'temporary': 'true'}
@@ -152,9 +158,17 @@ class Queue:
 
 def build():
     project = os.environ['GOOGLE_CLOUD_PROJECT']
+    drive_fetcher = None
+    if os.environ.get('ENABLE_DRIVE_READER') == 'true':
+        import drive_fetch
+        reader_email = os.environ.get('DRIVE_READER_SERVICE_ACCOUNT') or None
+        drive_fetcher = lambda file_id, *, max_bytes: drive_fetch.fetch_drive_pdf(
+            file_id, max_bytes=max_bytes, reader_email=reader_email
+        )
     return CloudJobs(FirestoreRepo(project),
         Objects(project, os.environ['RESULT_BUCKET'], os.environ['DOWNLOAD_SIGNER']),
         Queue(project, os.environ['CLOUD_REGION'], os.environ['TASK_QUEUE'],
               os.environ['WORKER_URL'], os.environ['TASK_INVOKER']),
         (os.environ.get('LINK_KEY') or os.environ['API_TOKEN']).encode(), settings.LIMITS,
-        max_active=settings.MAX_ACTIVE, max_data_mb=settings.MAX_DATA_MB)
+        max_active=settings.MAX_ACTIVE, max_data_mb=settings.MAX_DATA_MB,
+        drive_fetcher=drive_fetcher)

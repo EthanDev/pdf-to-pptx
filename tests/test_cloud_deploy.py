@@ -256,5 +256,18 @@ class ForwardRelease(unittest.TestCase):
                     with self.assertRaises(RuntimeError):gcp.mcp_gate_off(state,DESCRIPTOR)
                     self.assertEqual(rpc.call_count,1)
 
+    def test_steady_state_deploy_preserves_enabled_poppins(self):
+        cloud=FakeCloud()
+        cloud.services[gcp.API]['spec']['template']['spec']['containers'][0]['env'].append({'name':'ENABLE_POPPINS_JOBS','value':'true'})
+        with self.setup(cloud) as (c,evidence,idle,gate),patch.object(gcp,'default_poppins_smoke',return_value={'status':'pass','font_policy':'poppins'}) as smoke:
+            gcp.deploy()
+            deploys=[call for call in c.calls if call[:2]==('run','deploy')]
+            self.assertEqual([call[2] for call in deploys],[gcp.WORKER,gcp.API])
+            self.assertIn('ENABLE_POPPINS_JOBS=true',str(deploys[1]))
+            gate.assert_not_called()
+            smoke.assert_called_once()
+            self.assertEqual(c.queue,'RUNNING')
+            self.assertEqual(json.loads((evidence/'forward-upgrade.json').read_text())['stage'],'enabled')
+
 
 if __name__=='__main__':unittest.main()

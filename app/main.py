@@ -7,6 +7,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 import jobs
+import fetch
 
 TOKEN = os.environ.get("API_TOKEN", "")
 if len(TOKEN) < 24: raise SystemExit("Set API_TOKEN to a long random secret (24+ characters).")
@@ -53,7 +54,7 @@ async def convert_pdf(url: str, wait_seconds: int = 25, font_policy: Literal['pr
     """Download an https PDF and turn it into PowerPoint: text becomes editable text boxes, while shapes, charts and photos stay in a background picture. font_policy defaults to poppins; choose preserve explicitly to retain source fonts. Waits up to wait_seconds (max 25); if unfinished call job_status with the job_id. Done: pptx_url is a download link and report lists text boxes, picture-only pages and warnings."""
     deadline = time.monotonic() + max(0, min(wait_seconds, WAIT_S))
     try: jid = await asyncio.to_thread(jobs.start, url, font_policy=font_policy)
-    except (jobs.TooManyJobs, jobs.ServiceFull) as e: raise ToolError(str(e))
+    except (jobs.TooManyJobs, jobs.ServiceFull, fetch.FetchError) as e: raise ToolError(str(e))
     while True:
         j = await asyncio.to_thread(jobs.get, jid)
         if j is None: raise ToolError("The job record could not be found. Start it again.")
@@ -119,6 +120,7 @@ async def health(): return {"ok": True}
 def convert_start(req: ConvertReq, authorization: str | None = Header(None)):
     check(authorization)
     try: return {"job_id": jobs.start(req.url, font_policy=req.font_policy)}
+    except fetch.FetchError as e: raise HTTPException(400, str(e))
     except jobs.TooManyJobs as e: raise HTTPException(429, str(e))
     except jobs.ServiceFull as e: raise HTTPException(503, str(e))
 

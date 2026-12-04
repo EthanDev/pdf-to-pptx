@@ -45,6 +45,9 @@ class Objects:
     def put(self,key,data):
         self.generation+=1
         self.data[key]={'data':data,'size':len(data),'generation':self.generation,'md5':hashlib.md5(data).hexdigest()}
+    def put_input(self,key,data):
+        self.put(key,data)
+        return self.metadata(key)
     def metadata(self,key):
         obj=self.data.get(key)
         return None if obj is None else {k:obj[k] for k in ('size','generation','md5')}
@@ -213,6 +216,25 @@ class Protocol(unittest.TestCase):
     def test_capacity_fails_before_upload_grant(self):
         jid=self.start();self.jobs.max_data=599_999_999
         self.assertTrue(self.claim(jid)['terminal']);self.assertEqual(self.counters()['reserved'],0)
+
+    def test_drive_staging_signed_claim_and_cleanup(self):
+        fetched=[]
+        def drive_fetcher(file_id,*,max_bytes):
+            fetched.append((file_id,max_bytes))
+            return b'%PDF-1.7\nprivate-biscotte','Biscotte Audit.pdf'
+        jobs=CloudJobs(self.repo,self.objects,self.queue,b'k'*32,settings.LIMITS,now=lambda:self.time,drive_fetcher=drive_fetcher)
+        jid=jobs.start('https://drive.google.com/file/d/1XPMQJBJ2zxFY4bOfB8LXIL5IsoNTnXca/view?usp=sharing')
+        self.assertEqual(fetched,[('1XPMQJBJ2zxFY4bOfB8LXIL5IsoNTnXca',int(settings.LIMITS['max_pdf_mb']*1_000_000))])
+        self.assertEqual(self.repo.get(jobkey(jid))['url'],'')
+        self.assertEqual(self.objects.data[f'inputs/{jid}.pdf']['data'],b'%PDF-1.7\nprivate-biscotte')
+        claimed=jobs.claim(jid,jobs.capability(jid))
+        self.assertIn(f'inputs/{jid}.pdf',claimed['url'])
+        self.assertEqual(claimed['filename'],'Biscotte Audit.pdf')
+        uri=jobs.upload(jid,claimed['attempt_id'],claimed['credential'],len(b'PKdrive'))
+        self.objects.upload(uri,b'PKdrive')
+        jobs.finish(jid,claimed['attempt_id'],claimed['credential'],{'pages':1,'text_boxes':1},'Biscotte_Audit.pptx')
+        self.assertEqual(self.objects.data[f'inputs/{jid}.pdf']['size'],0)
+        self.assertFalse(self.repo.get(jobkey(jid))['cleanup_pending'])
 
 
 if __name__=='__main__':unittest.main()

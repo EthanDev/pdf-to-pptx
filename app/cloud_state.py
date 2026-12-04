@@ -59,12 +59,13 @@ def attemptkey(jid, aid):
 
 class CloudJobs:
     def __init__(self, repo, objects, queue, key, limits, *, now=time.time,
-                 max_active=20, max_data_mb=2000, allow_poppins=None):
+                 max_active=20, max_data_mb=2000, allow_poppins=None, drive_fetcher=None):
         self.allow_poppins = (os.environ.get('ENABLE_POPPINS_JOBS') == 'true'
                               if allow_poppins is None else allow_poppins)
         self.repo, self.objects, self.queue = repo, objects, queue
         self.key, self.limits, self.now = key, limits, now
         self.max_active, self.max_data = max_active, int(max_data_mb * 1_000_000)
+        self.drive_fetcher = drive_fetcher
         self._maintenance_lock = threading.Lock()
         self._next_clean = 0
 
@@ -86,6 +87,17 @@ class CloudJobs:
             raise Full('Poppins conversions are temporarily unavailable.')
         jid, now = uuid.uuid4().hex[:12], self.now()
         options = self.limits | (limits or {})
+        input_object, input_generation, input_filename = '', 0, ''
+        if self.drive_fetcher is not None:
+            import drive_fetch
+            file_id = drive_fetch.parse_drive_file_id(url)
+            if file_id:
+                pdf_bytes, input_filename = self.drive_fetcher(
+                    file_id, max_bytes=int(options['max_pdf_mb'] * 1_000_000)
+                )
+                input_object = f'inputs/{jid}.pdf'
+                input_generation = self.objects.put_input(input_object, pdf_bytes)['generation']
+                del pdf_bytes
         def admit(d):
             c = d[COUNTERS] or {'active': 0, 'running': 0, 'used': 0, 'reserved': 0}
             if d[jobkey(jid)]:
@@ -96,12 +108,24 @@ class CloudJobs:
                 raise Full('The service is full. Try again later.')
             c['active'] += 1
             d[COUNTERS] = c
-            d[jobkey(jid)] = {'job_id': jid, 'state': 'queued', 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
-                             'created_at': now, 'deadline': now + 1800, 'outbox': True, 'url': url,
-                             'attempts': [], 'attempt_id': '', 'limits': options, 'font_policy': font_policy,
-                             'cleanup_pending': False}
+            record = {'job_id': jid, 'state': 'queued', 'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+                      'created_at': now, 'deadline': now + 1800, 'outbox': True, 'url': '' if input_object else url,
+                      'attempts': [], 'attempt_id': '', 'limits': options, 'font_policy': font_policy,
+                      'cleanup_pending': False}
+            if input_object:
+                record.update(input_object=input_object, input_generation=input_generation,
+                              input_filename=input_filename, input_fenced=False)
+            d[jobkey(jid)] = record
             return jid
-        self.repo.atomic([jobkey(jid), COUNTERS], admit)
+        try:
+            self.repo.atomic([jobkey(jid), COUNTERS], admit)
+        except Exception:
+            if input_object:
+                try:
+                    self.objects.fence(input_object)
+                except Exception:
+                    pass
+            raise
         self.dispatch(jid)
         return jid
 
@@ -187,10 +211,23 @@ class CloudJobs:
                      'stage': f'attempts/{jid}/{aid}.pptx', 'final': f'final/{jid}/{aid}.pptx',
                      'upload_may_exist': False, 'copy_may_exist': False,
                      'stage_fenced': False, 'final_fenced': False, 'session': '', 'expected_size': 0}
-            return reply(False, aid) | {'attempt_id': aid, 'credential': self.capability(jid, aid),
+            result = reply(False, aid) | {'attempt_id': aid, 'credential': self.capability(jid, aid),
                     'url': j['url'], 'limits': j['limits'], 'font_policy': font_policy,
                     'budget': max(1, min(300, int(j['deadline']-now-10)))}
-        return self.repo.atomic([jk, ak, COUNTERS], claim)
+            if j.get('input_object'):
+                result.update(input_object=j['input_object'], input_generation=j['input_generation'],
+                              input_filename=j.get('input_filename') or 'document.pdf',
+                              job_deadline=j['deadline'])
+            return result
+        claimed = self.repo.atomic([jk, ak, COUNTERS], claim)
+        if not claimed.get('terminal') and claimed.get('input_object'):
+            input_object = claimed.pop('input_object')
+            input_generation = claimed.pop('input_generation')
+            input_filename = claimed.get('input_filename') or 'document.pdf'
+            deadline = min(int(self.now()) + 600, int(claimed.pop('job_deadline')))
+            claimed['url'] = self.objects.signed_get(input_object, input_generation, deadline, input_filename)
+            claimed['filename'] = input_filename
+        return claimed
 
     def _valid(self, j, a, *, phases=('active',)):
         if not j or not a or j['state'] in TERMINAL or j['attempt_id'] != a['attempt_id'] or a['phase'] not in phases:
@@ -299,17 +336,19 @@ class CloudJobs:
             if a['phase'] in ('active', 'publishing') and self.now() < a['lease'] and j['state'] not in TERMINAL:
                 return None
             a['phase'] = 'cleaning_published' if winner else 'fencing'
-            return dict(a), winner
+            return dict(a), winner, (j.get('input_object') if j['state'] in TERMINAL and not j.get('input_fenced') else '')
         selected = self.repo.atomic([jk, ak], fence_intent)
         if not selected:
             return
-        a, winner = selected
+        a, winner, input_object = selected
         if a['session']:
             self.objects.cancel(a['session'])
         if a['upload_may_exist'] and not a['stage_fenced']:
             self.objects.fence(a['stage'])
         if not winner and a['copy_may_exist'] and not a['final_fenced']:
             self.objects.fence(a['final'])
+        if input_object:
+            self.objects.fence(input_object)
         def release(d):
             j, attempt, c = d[jk], d[ak], d[COUNTERS]
             if not j or not attempt:
@@ -328,6 +367,8 @@ class CloudJobs:
                 c['used'] -= j['size_bytes']
                 j['size_accounted'] = False
             attempt['phase'] = 'published' if winner else 'fenced'
+            if input_object:
+                j['input_fenced'] = True
             if j['state'] in ('running', 'publishing', 'retrying') and j['attempt_id'] == aid:
                 if self.now() < j['deadline'] and len(j['attempts']) < 3:
                     j['state'] = 'queued'
@@ -352,6 +393,8 @@ class CloudJobs:
                     return
                 if not a['final_fenced'] and not (j['state'] == 'done' and j['attempt_id'] == aid):
                     return
+            if j.get('input_object') and not j.get('input_fenced'):
+                return
             j['cleanup_pending'] = False
         self.repo.atomic(keys, clear)
 

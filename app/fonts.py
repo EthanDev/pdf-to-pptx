@@ -39,6 +39,26 @@ def set_typefaces(props, family):
     props.set('lang', 'en-US')
 
 
+def apply_text_alpha(run, alpha):
+    """Preserve PDF text opacity (< 255) as OOXML <a:alpha> on srgbClr."""
+    if alpha is None or not (0 <= alpha < 255):
+        return
+    from pptx.oxml.xmlchemy import OxmlElement
+    from pptx.oxml.ns import qn
+    rpr = run._r.get_or_add_rPr()
+    fill = rpr.find(qn('a:solidFill'))
+    if fill is None:
+        return
+    srgb = fill.find(qn('a:srgbClr'))
+    if srgb is None:
+        return
+    node = srgb.find(qn('a:alpha'))
+    if node is None:
+        node = OxmlElement('a:alpha')
+        srgb.append(node)
+    node.set('val', str(round(alpha / 255 * 100000)))
+
+
 def set_policy_theme(prs):
     """Set explicit font schemes/defaults only for the opted-in deck."""
     ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
@@ -127,9 +147,13 @@ def span_style(doc, sp):
 
     Fallback for unknown descriptors: explicit span flags/name only, never
     guess bold from text size. 600–900 map to the supported Bold (700) face.
+    Explicit non-bold names (Regular, Medium, Light, etc.) are not promoted
+    to bold by a stray bold bit in flags.
     """
     name = sp['font']
-    bold = bool(sp['flags'] & 16) or bool(re.search('bold|black|heavy', name, re.I))
+    explicit_bold = bool(re.search('bold|black|heavy', name, re.I))
+    explicit_nonbold = not explicit_bold and bool(re.search('regular|light|thin|book|medium', name, re.I))
+    bold = explicit_bold or (bool(sp['flags'] & 16) and not explicit_nonbold)
     match = re.fullmatch(r'Type3 \((\d+) \d+ R\)', name)
     if match:
         kind, ref = doc.xref_get_key(int(match[1]), 'FontDescriptor')

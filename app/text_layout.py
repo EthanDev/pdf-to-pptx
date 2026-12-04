@@ -5,7 +5,7 @@ import pymupdf
 from pptx.dml.color import RGBColor
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
 from pptx.util import Emu, Pt
-from fonts import face_for, measure, ink_bounds, span_style, set_typefaces
+from fonts import face_for, measure, ink_bounds, span_style, set_typefaces, apply_text_alpha
 
 
 def contiguous_lines(lines):
@@ -13,7 +13,8 @@ def contiguous_lines(lines):
 
     PyMuPDF usually already separates columns. Also guard against a single
     extracted line containing independently positioned labels or baselines.
-    Tiny rounding gaps at a style transition must not become fixed offsets.
+    Tiny rounding gaps at a style transition must not become fixed offsets,
+    while word-sized gaps between non-whitespace spans preserve a space.
     """
     groups = []
     for _, spans in lines:
@@ -25,9 +26,23 @@ def contiguous_lines(lines):
                 prev = group[-1]
                 gap = sp['origin'][0] - prev['bbox'][2]
                 same_baseline = abs(sp['origin'][1] - prev['origin'][1]) <= 0.25
-                if not same_baseline or gap > max(sp['size'], prev['size']) * 0.45 or gap < -max(sp['size'], prev['size']) * 0.2:
+                max_size = max(sp['size'], prev['size'])
+                if not same_baseline or gap > max_size * 0.45 or gap < -max_size * 0.2:
                     groups.append(group)
                     group = []
+                elif (gap >= max_size * 0.14 and not prev['text'][-1].isspace()
+                        and not sp['text'][0].isspace()):
+                    space = dict(prev)
+                    space['text'] = ' '
+                    space['origin'] = (prev['bbox'][2], prev['origin'][1])
+                    space['bbox'] = (prev['bbox'][2], prev['bbox'][1], sp['origin'][0], prev['bbox'][3])
+                    prev_ul = prev.get('_underline_chars', set())
+                    next_ul = sp.get('_underline_chars', set())
+                    if (len(prev['text']) - 1) in prev_ul and 0 in next_ul:
+                        space['_underline_chars'] = {0}
+                    else:
+                        space.pop('_underline_chars', None)
+                    group.append(space)
             group.append(sp)
         if group:
             groups.append(group)
@@ -66,10 +81,11 @@ def _runs(page, spans):
         tracking = 0.0
         if original_family == 'IBM Plex Mono' and len(sp['text']) > 1:
             source_width = sum(measure(face, text, sp['size'])[0] for _, text, face in chunks)
-            tracking = (sp['bbox'][2] - sp['bbox'][0] - source_width) / (len(sp['text']) - 1)
+            tracking = max(-0.05 * sp['size'], (sp['bbox'][2] - sp['bbox'][0] - source_width) / (len(sp['text']) - 1))
         for (fam, bold, underlined), text, face in chunks:
             runs.append({'text': text, 'family': fam, 'bold': bold, 'size': sp['size'],
-                         'color': sp['color'], 'tracking': tracking if fam == original_family else 0.0,
+                         'color': sp['color'], 'alpha': sp.get('alpha', 255),
+                         'tracking': tracking if fam == original_family else 0.0,
                          'face': face, 'underline': underlined})
     return runs
 
@@ -187,6 +203,7 @@ def add_lines(slide, page, lines, scale, ox, oy, fonts, faces):
             f.size = Emu(round(size * 12700))
             c = item['color']
             f.color.rgb = RGBColor((c >> 16) & 255, (c >> 8) & 255, c & 255)
+            apply_text_alpha(run, item.get('alpha', 255))
             props = run._r.get_or_add_rPr()
             set_typefaces(props, item['family'])
             if item['tracking']:

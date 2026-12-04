@@ -96,4 +96,12 @@ class FontTests(unittest.TestCase):
         with self.assertRaisesRegex(convert.ConvertError, 'font_policy'):
             convert.convert(b'', font_policy='unknown')
 
+    def test_explicit_nonbold_names_not_promoted_by_flag(self):
+        from fonts import span_style
+        with pymupdf.open() as doc:
+            for name in ('Figtree-Medium', 'Inter-Regular', 'Poppins-Light'):
+                self.assertEqual(span_style(doc, {'font': name, 'flags': 16}), ('Poppins', False))
+            for name in ('Figtree-Bold', 'Figtree-ExtraBold', 'Poppins-SemiBold'):
+                self.assertEqual(span_style(doc, {'font': name, 'flags': 0}), ('Poppins', True))
+
 if __name__ == '__main__': unittest.main()

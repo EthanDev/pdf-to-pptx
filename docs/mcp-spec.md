@@ -20,7 +20,9 @@ A missing or wrong token returns HTTP 401 with `WWW-Authenticate: Bearer`. A mis
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `convert_pdf` | `url`: direct HTTPS PDF link; `wait_seconds`: integer, default 25; `font_policy`: `poppins` (default) or `preserve` | Job, waiting at most `RUN_WAIT_S` |
+| `convert_pdf` | `url`: direct HTTPS PDF link or Google Drive file link; `wait_seconds`: integer, default 25; `font_policy`: `poppins` (default) or `preserve` | Job, waiting at most `RUN_WAIT_S` |
+
+In Cloud mode with `ENABLE_DRIVE_READER=true`, standard Google Drive links (`https://drive.google.com/file/d/<id>/view`, `open?id=`, `uc?id=`) are read directly via the Drive API (`supportsAllDrives=true`) by the coordinator's read-only Drive identity (`pptx-drive-reader@pdf-to-pptx-261103-7ec3.iam.gserviceaccount.com`) and staged privately in Cloud Storage for the zero-role worker. Grant that service account **Viewer** access on a Shared Drive once so team members can pass normal Drive links without "anyone with the link" sharing.
 | `job_status` | `job_id`: string | Job with a fresh download link when done |
 | `get_pptx_file` | `job_id`: string | Filename, media type, raw size, SHA-256 and base64 file |
 

@@ -121,7 +121,8 @@ def attempt(jid, credential, coordinator, directory, expected_parent):
                 response = client.put(uri, content=handle, timeout=90,
                                       headers={'Content-Length': str(size), 'Content-Range': f'bytes 0-{size-1}/{size}'})
             response.raise_for_status()
-            filename = (re.sub(r'[^A-Za-z0-9._-]', '_', name.rsplit('.',1)[0])[:80] or 'document')+'.pptx'
+            source_name = claim.get('filename') or name
+            filename = (re.sub(r'[^A-Za-z0-9._-]', '_', source_name.rsplit('.',1)[0])[:80] or 'document')+'.pptx'
             post('finish', {'attempt_id': aid, 'filename': filename, 'report': result['report']}, credential)
         except (fetch.FetchError, ValueError) as error:
             if not aid:
