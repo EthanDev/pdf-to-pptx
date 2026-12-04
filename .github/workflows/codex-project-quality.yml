@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 -m pip install -r requirements.lock
+      - run: python3 -m pip install -r requirements.lock -r requirements-test.lock
       - name: Run project checks
         run: python3 .codex/quality-runtime/checks.py
       - name: Test reviewed-contract compatibility

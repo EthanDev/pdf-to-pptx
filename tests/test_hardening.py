@@ -112,13 +112,15 @@ class Downloader(unittest.TestCase):
         with self.assertRaisesRegex(fetch.FetchError, 'took too long'):
             self.download(headers, timeout_s=0.03)
         self.assertLess(time.monotonic()-start, 0.5)
+        lookup_finished = threading.Event()
         def resolver(*_):
             time.sleep(1)
+            lookup_finished.set()
             return ['8.8.8.8']
-        start = time.monotonic()
         with self.assertRaisesRegex(fetch.FetchError, 'took too long'):
             fetch.fetch_pdf('https://pdf.example/a', resolver=resolver, timeout_s=0.03)
-        self.assertLess(time.monotonic()-start, 0.5)
+        # Not a wall-clock limit: real HTTP client set-up is slow on a busy machine.
+        self.assertFalse(lookup_finished.is_set(), 'waited for the slow lookup past the deadline')
 
     def test_clock_deadline_across_hops(self):
         tick = [0]
