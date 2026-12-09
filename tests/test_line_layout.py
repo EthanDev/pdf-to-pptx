@@ -395,5 +395,16 @@ class LineLayoutTests(unittest.TestCase):
                 spc = int(run._r.get_or_add_rPr().get('spc', '0'))
                 self.assertGreater(spc, 50)
 
+    def test_inter_span_gap_before_bold_phrase_not_split(self):
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=500, height=120)
+            size = 18.0
+            page.insert_text((100, 50), '×', fontname='helv', fontsize=size)
+            w = pymupdf.get_text_length('×', fontname='helv', fontsize=size)
+            page.insert_text((100 + w + size * 0.55, 50), 'Tourism and Events NT', fontname='hebo', fontsize=size)
+            data, _ = convert.convert(doc.tobytes(), dpi=36, font_policy='poppins')
+        boxes = [s for s in Presentation(io.BytesIO(data)).slides[0].shapes if s.has_text_frame]
+        self.assertTrue(any('Tourism and Events NT' in b.text and '×' in b.text for b in boxes))
+
 if __name__ == '__main__':
     unittest.main()

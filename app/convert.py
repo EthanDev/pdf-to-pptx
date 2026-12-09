@@ -34,49 +34,56 @@ def _invisible_share(page) -> float:
     return hidden / total if total else 0.0
 
 def _repair_synthetic_spaces(page, keep):
-    """Replace MuPDF-synthesized inter-letter spaces when real spaces or uniform tracking exist."""
-    if not keep or not any(' ' in ''.join(s['text'] for s in spans) for _, spans in keep):
+    """Replace MuPDF-synthesized inter-letter spaces per span without dropping inter-span spaces."""
+    if not keep or not any(' ' in s['text'].strip() for _, spans in keep for s in spans):
         return keep
-    inhibited = []
+    inhibited_spans = []
     for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT | pymupdf.TEXT_INHIBIT_SPACES).get("blocks", []):
         for ln in b.get("lines", []) if b.get("type") == 0 else []:
-            spans = [s for s in ln["spans"] if s["text"].strip() or s["text"]]
-            text = "".join(s["text"] for s in spans)
-            if not text.strip():
-                continue
             dx, dy = ln.get("dir", (1, 0))
             if abs(dy) > 0.01 or dx < 0:
                 continue
-            inhibited.append((pymupdf.Rect(ln["bbox"]), spans, text, "".join(text.split())))
+            for inh_sp in ln["spans"]:
+                inh_inner = inh_sp["text"].strip()
+                if inh_inner:
+                    inhibited_spans.append((inh_sp, inh_inner, "".join(inh_inner.split())))
     repaired = []
     for rect, spans in keep:
-        default_text = "".join(s["text"] for s in spans)
-        if " " not in default_text:
-            repaired.append((rect, spans))
-            continue
-        compact = "".join(default_text.split())
-        y0 = spans[0]["origin"][1]
-        matches = [
-            (inh_rect, inh_spans, inh_text)
-            for inh_rect, inh_spans, inh_text, inh_compact in inhibited
-            if inh_compact == compact
-            and abs(inh_spans[0]["origin"][1] - y0) <= 0.5
-            and abs(inh_rect.x0 - rect.x0) <= 2.0
-            and abs(inh_rect.x1 - rect.x1) <= 2.0
-        ]
-        if len(matches) == 1 and len(matches[0][2]) < len(default_text):
-            inh_rect, inh_spans, inh_text = matches[0]
-            has_real_spaces = " " in inh_text.strip()
-            tokens = default_text.strip().split(" ")
-            single_letter_tracked = len(tokens) >= 3 and all(len(t) == 1 and t.isalnum() for t in tokens)
-            if has_real_spaces or single_letter_tracked:
-                block_id = spans[0].get("_block_id")
-                for sp in inh_spans:
-                    sp["_block_id"] = block_id
-                    sp["_inhibit_spaces"] = True
-                repaired.append((inh_rect, inh_spans))
+        new_spans = []
+        for sp in spans:
+            raw_text = sp["text"]
+            inner = raw_text.strip()
+            if " " not in inner:
+                new_spans.append(sp)
                 continue
-        repaired.append((rect, spans))
+            lead = raw_text[:len(raw_text) - len(raw_text.lstrip())]
+            trail = raw_text[len(raw_text.rstrip()):]
+            compact = "".join(inner.split())
+            y0 = sp["origin"][1]
+            matches = [
+                (inh_sp, inh_inner)
+                for inh_sp, inh_inner, inh_compact in inhibited_spans
+                if inh_compact == compact
+                and inh_sp["font"] == sp["font"]
+                and abs(inh_sp["size"] - sp["size"]) <= 0.1
+                and inh_sp["color"] == sp["color"]
+                and abs(inh_sp["origin"][1] - y0) <= 0.5
+                and abs(inh_sp["bbox"][0] - sp["bbox"][0]) <= 2.0
+                and abs(inh_sp["bbox"][2] - sp["bbox"][2]) <= 2.0
+            ]
+            if len(matches) == 1 and len(matches[0][1]) < len(inner):
+                inh_inner = matches[0][1]
+                has_real_spaces = " " in inh_inner
+                tokens = inner.split(" ")
+                single_letter_tracked = len(tokens) >= 3 and all(len(t) == 1 and t.isalnum() for t in tokens)
+                if has_real_spaces or single_letter_tracked:
+                    updated = dict(sp)
+                    updated["text"] = lead + inh_inner + trail
+                    updated["_inhibit_spaces"] = True
+                    new_spans.append(updated)
+                    continue
+            new_spans.append(sp)
+        repaired.append((rect, new_spans))
     return repaired
 
 
