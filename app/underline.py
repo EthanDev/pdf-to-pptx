@@ -26,12 +26,17 @@ def find_underlines(page, lines):
         return [], diagnostic
     raw = page.get_text('rawdict')
     rawlines = [l for b in raw['blocks'] if b['type'] == 0 for l in b['lines']]
+    rawlines_inh = None
+    if any(spans and spans[0].get('_inhibit_spaces') for _, spans in lines):
+        raw_inh = page.get_text('rawdict', flags=pymupdf.TEXTFLAGS_DICT | pymupdf.TEXT_INHIBIT_SPACES)
+        rawlines_inh = [l for b in raw_inh['blocks'] if b['type'] == 0 for l in b['lines']]
     textlines = []
     for _, spans in lines:
         text = ''.join(s['text'] for s in spans)
         if not text:
             continue
-        matches = [l for l in rawlines if ''.join(c['c'] for s in l['spans'] for c in s['chars']) == text
+        source_raw = rawlines_inh if (rawlines_inh is not None and spans[0].get('_inhibit_spaces')) else rawlines
+        matches = [l for l in source_raw if ''.join(c['c'] for s in l['spans'] for c in s['chars']) == text
                    and abs(l['spans'][0]['origin'][1] - spans[0]['origin'][1]) < .1
                    and abs(l['bbox'][0] - spans[0]['origin'][0]) < .5]
         if len(matches) != 1:

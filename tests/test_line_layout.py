@@ -364,5 +364,36 @@ class LineLayoutTests(unittest.TestCase):
                 self.assertAlmostEqual(int(alpha_node.get('val')) / 100000, 0.5, delta=0.02)
                 self.assertIsNone(opaque_run._r.find('a:rPr/a:solidFill/a:srgbClr/a:alpha', ns))
 
+    def test_wide_letter_spacing_does_not_synthesize_inter_letter_spaces(self):
+        mono_path = str(face_for('IBM Plex Mono'))
+        mono_font = pymupdf.Font(fontfile=mono_path)
+        label = 'AI DISCOVERY AUDIT · DOMESTIC HOLIDAYS · AUSTRALIA'
+        for ls in (0.16, 0.20):
+            with self.subTest(letter_spacing=ls), pymupdf.open() as doc:
+                page = doc.new_page(width=700, height=200)
+                size = 7.31
+                x = 40.0
+                for ch in label:
+                    page.insert_text((x, 50), ch, fontname='plex', fontfile=mono_path, fontsize=size)
+                    x += size * (0.60 + ls)
+                x = 40.0
+                for ch in 'SUMMARY':
+                    page.insert_text((x, 90), ch, fontname='plex', fontfile=mono_path, fontsize=size)
+                    x += size * (0.60 + ls)
+                x = 40.0
+                for word in ('Hello', 'World'):
+                    page.insert_text((x, 130), word, fontname='plex', fontfile=mono_path, fontsize=10.0)
+                    x += mono_font.text_length(word, fontsize=10.0) + 10.0 * 0.28
+                data, _ = convert.convert(doc.tobytes(), dpi=36, font_policy='poppins')
+                boxes = [s for s in Presentation(io.BytesIO(data)).slides[0].shapes if s.has_text_frame]
+                texts = [b.text for b in boxes]
+                self.assertIn(label, texts)
+                self.assertIn('SUMMARY', texts)
+                self.assertIn('Hello World', texts)
+                label_box = next(b for b in boxes if b.text == label)
+                run = label_box.text_frame.paragraphs[0].runs[0]
+                spc = int(run._r.get_or_add_rPr().get('spc', '0'))
+                self.assertGreater(spc, 50)
+
 if __name__ == '__main__':
     unittest.main()

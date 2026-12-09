@@ -33,6 +33,53 @@ def _invisible_share(page) -> float:
     hidden = sum(len(s.get("chars", ())) for s in trace if s.get("type") == 3)
     return hidden / total if total else 0.0
 
+def _repair_synthetic_spaces(page, keep):
+    """Replace MuPDF-synthesized inter-letter spaces when real spaces or uniform tracking exist."""
+    if not keep or not any(' ' in ''.join(s['text'] for s in spans) for _, spans in keep):
+        return keep
+    inhibited = []
+    for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT | pymupdf.TEXT_INHIBIT_SPACES).get("blocks", []):
+        for ln in b.get("lines", []) if b.get("type") == 0 else []:
+            spans = [s for s in ln["spans"] if s["text"].strip() or s["text"]]
+            text = "".join(s["text"] for s in spans)
+            if not text.strip():
+                continue
+            dx, dy = ln.get("dir", (1, 0))
+            if abs(dy) > 0.01 or dx < 0:
+                continue
+            inhibited.append((pymupdf.Rect(ln["bbox"]), spans, text, "".join(text.split())))
+    repaired = []
+    for rect, spans in keep:
+        default_text = "".join(s["text"] for s in spans)
+        if " " not in default_text:
+            repaired.append((rect, spans))
+            continue
+        compact = "".join(default_text.split())
+        y0 = spans[0]["origin"][1]
+        matches = [
+            (inh_rect, inh_spans, inh_text)
+            for inh_rect, inh_spans, inh_text, inh_compact in inhibited
+            if inh_compact == compact
+            and abs(inh_spans[0]["origin"][1] - y0) <= 0.5
+            and abs(inh_rect.x0 - rect.x0) <= 2.0
+            and abs(inh_rect.x1 - rect.x1) <= 2.0
+        ]
+        if len(matches) == 1 and len(matches[0][2]) < len(default_text):
+            inh_rect, inh_spans, inh_text = matches[0]
+            has_real_spaces = " " in inh_text.strip()
+            tokens = default_text.strip().split(" ")
+            single_letter_tracked = len(tokens) >= 3 and all(len(t) == 1 and t.isalnum() for t in tokens)
+            if has_real_spaces or single_letter_tracked:
+                block_id = spans[0].get("_block_id")
+                for sp in inh_spans:
+                    sp["_block_id"] = block_id
+                    sp["_inhibit_spaces"] = True
+                repaired.append((inh_rect, inh_spans))
+                continue
+        repaired.append((rect, spans))
+    return repaired
+
+
 def _lines(page):
     """Horizontal text lines worth turning into text boxes, and how many lines were left in the picture (rotated)."""
     keep, skipped, protected = [], 0, []
@@ -52,7 +99,7 @@ def _lines(page):
     # should remain in the picture. Preserve this page as a picture on conflict.
     if any(rect.intersects(other) for rect, _ in keep for other in protected):
         return [], skipped + len(keep)
-    return keep, skipped
+    return _repair_synthetic_spaces(page, keep), skipped
 
 def _picture(page, lines, dpi):
     """The page as a PNG with the given text lines taken out (nothing else is touched)."""
